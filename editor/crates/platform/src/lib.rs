@@ -1680,10 +1680,10 @@ impl NativeApplication {
         // the keyboard, and a box nobody can see is a box nobody can use.
         self.git = None;
         self.search = None;
-        self.add_folder_box = Some(RenameBox::message(
-            "要加进工作区的文件夹（相对工作区文件所在目录，或写全路径）",
-        ));
-        self.status = Some("写文件夹的路径，回车确认，Esc 取消".to_owned());
+        self.add_folder_box = Some(RenameBox::message("文件夹路径"));
+        self.status = Some(
+            "写文件夹的路径（相对工作区文件所在目录，或写全路径），回车确认，Esc 取消".to_owned(),
+        );
     }
 
     /// Asks which folder of the workspace is taken out.
@@ -6032,6 +6032,7 @@ impl NativeApplication {
                 When::HasFile => "要文件".to_owned(),
                 When::HasNameAtCaret => "要名字".to_owned(),
                 When::HasRepository => "要仓库".to_owned(),
+                When::HasWorkspace => "要工作区".to_owned(),
             };
             lines.push(DeveloperLine::text(format!(
                 "{:<28} {:<16} {:<12} {}",
@@ -8527,6 +8528,96 @@ fn push_rename_box(
     );
 }
 
+/// The height of one row of the list of the roots of the workspace.
+const ROOT_ROW_HEIGHT: f32 = 22.0;
+
+/// The place of the box that asks which folder of the workspace is taken out.
+///
+/// The box sits in the top left corner of the body, the way the box that
+/// asks for a name does: it is in the way of nothing.
+fn root_box_rect(body: Rect, rows: usize) -> Rect {
+    let width = 380.0f32.min(body.size.width.max(1.0));
+    let height = 40.0 + rows as f32 * ROOT_ROW_HEIGHT;
+    Rect::new(body.origin.x + 8.0, body.origin.y + 8.0, width, height)
+}
+
+/// Draws the box that asks which folder of the workspace is taken out.
+///
+/// The roots of the workspace are listed, and the one that is picked is the
+/// one that goes. The path of each one is written under its name: two
+/// folders may have the same name, and it is the path that tells them
+/// apart.
+fn push_root_box(
+    scene: &mut FrameScene,
+    size: Size,
+    body: Rect,
+    box_: Option<&RootBox>,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let Some(box_) = box_ else {
+        return;
+    };
+    let viewport = Rect::new(0.0, 0.0, size.width, size.height);
+    let roots = box_.roots();
+    let rect = root_box_rect(body, roots.len());
+
+    scene.push_quad(rect, Color::rgb(0.10, 0.12, 0.16), viewport);
+    scene.push_quad(
+        Rect::new(rect.origin.x, rect.origin.y, rect.size.width, 1.0),
+        Color::rgb(0.30, 0.58, 0.96),
+        viewport,
+    );
+
+    // The question, in a quieter colour.
+    let label = "拿掉哪个文件夹？";
+    let label_width = measurer.measure(label, 13.0).width;
+    scene.push_text(
+        label.to_owned(),
+        Rect::new(
+            rect.origin.x + 12.0,
+            rect.origin.y + 11.0,
+            label_width + 4.0,
+            20.0,
+        ),
+        TextStyle {
+            clip: viewport,
+            color: Color::rgb(0.55, 0.60, 0.68),
+            font_size: 13.0,
+            line_height: 20.0,
+            family: TextFamily::SansSerif,
+        },
+    );
+
+    for (index, root) in roots.iter().enumerate() {
+        let y = rect.origin.y + 38.0 + index as f32 * ROOT_ROW_HEIGHT;
+        // The one that is picked has a colour of its own: which folder goes
+        // is something a person has to see.
+        if index == box_.selected() {
+            scene.push_quad(
+                Rect::new(
+                    rect.origin.x + 4.0,
+                    y,
+                    (rect.size.width - 8.0).max(1.0),
+                    ROOT_ROW_HEIGHT,
+                ),
+                Color::rgb(0.18, 0.30, 0.52),
+                viewport,
+            );
+        }
+        scene.push_text(
+            root.name.clone(),
+            Rect::new(rect.origin.x + 12.0, y + 1.0, rect.size.width - 24.0, 20.0),
+            TextStyle {
+                clip: viewport,
+                color: Color::rgb(0.86, 0.89, 0.94),
+                font_size: 13.0,
+                line_height: 18.0,
+                family: TextFamily::SansSerif,
+            },
+        );
+    }
+}
+
 /// The place of the output panel of the task.
 ///
 /// The panel is at the bottom of the window, under the text of the document
@@ -10558,6 +10649,108 @@ mod tests {
         let contents = workspace_file::read(&written).expect("the file is read");
         assert_eq!(contents.folders.len(), 1);
         assert_eq!(contents.folders[0].path, ".");
+    }
+
+    #[test]
+    fn a_folder_can_be_added_to_the_workspace() {
+        let (directory, file) = a_workspace_file("workspace-add");
+        let third = directory.join("third");
+        fs::create_dir_all(&third).unwrap();
+        fs::write(third.join("three.txt"), "three\n").unwrap();
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        // The command asks for the path of the folder.
+        assert!(app.run_named_command("workspace.addFolder"));
+        assert!(app.add_folder_box.is_some(), "the box asks for the path");
+        for letter in "third".chars() {
+            let typed = letter.to_string();
+            app.handle_workspace_box_key(&character(&typed), Some(&typed));
+        }
+        app.handle_workspace_box_key(&named(NamedKey::Enter), None);
+
+        // The tree has the folder in it.
+        let names = the_names_of_the_tree(&app);
+        assert!(names.contains(&"third".to_owned()), "got {names:?}");
+        // The workspace file is written back: the folder is really in it.
+        let contents = workspace_file::read(&file).expect("the file is read");
+        assert_eq!(contents.folders.len(), 3);
+        assert_eq!(contents.folders[2].path, "third");
+        let said = app.status.clone().expect("the editor says what happened");
+        assert!(said.contains("third"), "got {said}");
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_is_not_added_to_the_workspace() {
+        let (_, file) = a_workspace_file("workspace-add-missing");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        assert!(app.run_named_command("workspace.addFolder"));
+        for letter in "nowhere".chars() {
+            let typed = letter.to_string();
+            app.handle_workspace_box_key(&character(&typed), Some(&typed));
+        }
+        app.handle_workspace_box_key(&named(NamedKey::Enter), None);
+
+        let said = app.status.clone().expect("the editor says what happened");
+        assert!(said.contains("不在了"), "got {said}");
+        let contents = workspace_file::read(&file).expect("the file is read");
+        assert_eq!(contents.folders.len(), 2, "the folder was not added");
+        // The box stays open: the path can be written again.
+        assert!(app.add_folder_box.is_some(), "the box is still open");
+    }
+
+    #[test]
+    fn a_folder_can_be_taken_out_of_the_workspace() {
+        let (_, file) = a_workspace_file("workspace-remove");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        // The command lists the roots of the workspace.
+        assert!(app.run_named_command("workspace.removeFolder"));
+        let box_ = app.remove_root_box.as_ref().expect("the box lists the roots");
+        assert_eq!(box_.roots().len(), 2);
+        assert_eq!(box_.selected_root().map(|root| root.name.as_str()), Some("first"));
+
+        // The second root is picked and taken out.
+        app.handle_workspace_box_key(&named(NamedKey::ArrowDown), None);
+        app.handle_workspace_box_key(&named(NamedKey::Enter), None);
+
+        let names = the_names_of_the_tree(&app);
+        assert!(!names.contains(&"乙".to_owned()), "got {names:?}");
+        let contents = workspace_file::read(&file).expect("the file is read");
+        assert_eq!(contents.folders.len(), 1);
+        assert_eq!(contents.folders[0].path, "first");
+        let said = app.status.clone().expect("the editor says what happened");
+        assert!(said.contains("乙"), "got {said}");
+    }
+
+    #[test]
+    fn the_roots_of_a_workspace_cannot_be_changed_without_a_workspace() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+
+        assert!(!app.run_named_command("workspace.addFolder"));
+        assert!(app.add_folder_box.is_none(), "no box is opened");
+        let said = app.status.clone().expect("the editor says what happened");
+        assert!(said.contains("还没有工作区"), "got {said}");
+
+        assert!(!app.run_named_command("workspace.removeFolder"));
+        assert!(app.remove_root_box.is_none(), "no box is opened");
+    }
+
+    #[test]
+    fn the_status_bar_says_how_many_folders_the_workspace_has() {
+        let (_, file) = a_workspace_file("workspace-count");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let status = app.status_bar_text();
+        assert!(
+            status.right.contains("2 个文件夹"),
+            "got {}",
+            status.right
+        );
     }
 
     #[test]
