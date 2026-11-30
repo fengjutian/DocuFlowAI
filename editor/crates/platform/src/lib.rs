@@ -6,6 +6,7 @@ mod command;
 mod command_palette;
 mod commands;
 mod completion;
+mod console;
 mod context;
 pub mod debug;
 mod developer;
@@ -68,6 +69,7 @@ use command::CommandBox;
 use command_palette::{CommandPalette, PaletteCommand};
 use commands::{CommandRegistry, Keybinding, Context as CommandContext, When};
 use completion::CompletionPopup;
+use console::{Console, ConsoleCommand};
 use debug::{BreakpointMark, Breakpoints, DebugPanel, DebugState, DebugStep, Debugger};
 use developer::{DeveloperCommand, DeveloperPanel, Line as DeveloperLine};
 use devlog::DevLog;
@@ -229,6 +231,11 @@ pub struct NativeApplication {
     breakpoint_condition: Option<CommandBox>,
     /// The box that asks for an expression to be worked out, when it is open.
     debug_expression: Option<CommandBox>,
+    /// The console of the debugger, when it is open.
+    ///
+    /// The console is the expression box kept open: the transcript of the
+    /// adapter, and a line to type into, the way a REPL works.
+    console: Option<Console>,
     /// The frame of the stack that was clicked on last, and when.
     ///
     /// Two clicks in a row on the same frame are a double click: they mean
@@ -677,6 +684,7 @@ impl NativeApplication {
             breakpoints: Breakpoints::default(),
             breakpoint_condition: None,
             debug_expression: None,
+            console: None,
             last_frame_click: None,
             breakpoint_condition_line: None,
             tabs,
@@ -3816,6 +3824,11 @@ impl NativeApplication {
     /// The output of the task and the panel of the debugger cannot both be
     /// there at once: the taller one gets the room.
     fn bottom_panel_height(&self) -> f32 {
+        // The console takes the bottom of the window while it is open, the
+        // way the panels of the task and of the debugger do.
+        if self.console.is_some() {
+            return console::HEIGHT;
+        }
         let task = self.task_panel_height();
         let debug = if self.debug.is_some() {
             debug::DEBUG_PANEL_HEIGHT
@@ -4885,6 +4898,7 @@ impl NativeApplication {
             || self.symbol_panel.is_some()
             || self.breakpoint_condition.is_some()
             || self.debug_expression.is_some()
+            || self.console.is_some()
             || self.git_box.is_some()
             || self.add_folder_box.is_some()
             || self.remove_root_box.is_some()
@@ -5595,9 +5609,47 @@ impl NativeApplication {
         }
     }
 
+    /// Opens the console of the debugger.
+    ///
+    /// The console needs a session: an expression is asked about in a frame,
+    /// and there is no frame without one. Without a session the editor says
+    /// so instead of opening an empty panel.
+    fn open_console(&mut self) {
+        if self.debug.is_none() {
+            self.status = Some("没有调试会话，打不开控制台".to_owned());
+            return;
+        }
+        self.take_the_keyboard_from_the_terminal();
+        self.console = Some(Console::new());
+        self.status = Some("写表达式，回车求值，Esc 关闭".to_owned());
+    }
+
+    /// Handles the keys of the console.
+    ///
+    /// While the console is open it takes every key: a letter that is typed
+    /// into it is not a letter of the document behind it.
+    fn handle_console_key<T: AsRef<str>>(&mut self, key: &Key<T>, text: Option<&str>) -> bool {
+        let Some(mut console) = self.console.take() else {
+            return false;
+        };
+        match console.handle_key(key, text, self.modifiers.control_key()) {
+            ConsoleCommand::None => {
+                self.console = Some(console);
+            }
+            ConsoleCommand::Close => {
+                self.console = None;
+                self.status = Some("控制台关掉了".to_owned());
+            }
+            ConsoleCommand::Evaluate(expression) => {
+                self.console = Some(console);
+                self.evaluate_the_expression(&expression);
+            }
+        }
+        true
+    }
+
     /// The address of the file that is on screen.
-    fn uri_of_the_open_file(&self) -> Option<String> {
-        self.uri_of_a_pane(front_tab(&self.groups))
+    fn uri_of_the_open_file(&self) -> Option<String> {        self.uri_of_a_pane(front_tab(&self.groups))
     }
 
     /// The address of the file of a tab.
@@ -6260,6 +6312,7 @@ impl NativeApplication {
             "debug.start" => self.start_debug_session(),
             "debug.stop" => self.stop_debug_session(),
             "debug.evaluate" => self.ask_for_an_expression(),
+            "debug.console" => self.open_console(),
             "agent.startTurn" => self.start_agent_turn(),
             other => {
                 self.status = Some(format!("命令 {other} 还不知道怎么跑"));
@@ -7163,6 +7216,12 @@ impl ApplicationHandler for NativeApplication {
                     window.request_redraw();
                     return;
                 }
+                // The console of the debugger takes every key while it is
+                // open: what is typed into it is not typed into the document.
+                if self.handle_console_key(&event.logical_key.as_ref(), event.text.as_deref()) {
+                    window.request_redraw();
+                    return;
+                }
                 // Ctrl+Shift+G opens the panel of the changes. While the
                 // panel is open it takes every key.
                 if self.handle_git_key(&event.logical_key.as_ref(), event.text.as_deref()) {
@@ -7506,6 +7565,12 @@ impl ApplicationHandler for NativeApplication {
                         developer: self.developer.as_ref(),
                         developer_lines: developer_lines.as_deref().unwrap_or(&[]),
                         debug: debug_panel,
+                        console: self.console.as_ref(),
+                        console_output: self
+                            .debug
+                            .as_ref()
+                            .map(|debug| debug.output.as_slice())
+                            .unwrap_or(&[]),
                         conflicts: conflict,
                     },
                 );
@@ -7683,6 +7748,10 @@ struct Chrome<'a> {
     developer_lines: &'a [DeveloperLine],
     /// The panel of the debugger, when there is a session.
     debug: Option<DebugPanel<'a>>,
+    /// The console of the debugger, when it is open.
+    console: Option<&'a Console>,
+    /// What the adapter has said, for the console.
+    console_output: &'a [String],
     /// The conflicts between the buffer and a proposed change.
     conflicts: Option<ConflictView>,
 }
@@ -8170,13 +8239,27 @@ fn build_scene(
             &mut ui_measurer,
         );
     }
-    // The output of the task is at the bottom of the window.
-    if let Some(panel) = chrome.task_panel {
-        push_task_panel(&mut scene, size, &panel, &mut ui_measurer);
-    }
-    // The panel of the debugger is at the bottom of the window as well.
-    if let Some(panel) = chrome.debug {
-        debug::draw_panel(&mut scene, viewport, size, &panel);
+    // The console of the debugger takes the bottom of the window while it is
+    // open: it is what the person types into, and the panels of the task and
+    // of the debugger take the same room.
+    if let Some(console) = chrome.console {
+        console::draw(
+            &mut scene,
+            viewport,
+            size,
+            console,
+            chrome.console_output,
+            &mut ui_measurer,
+        );
+    } else {
+        // The output of the task is at the bottom of the window.
+        if let Some(panel) = chrome.task_panel {
+            push_task_panel(&mut scene, size, &panel, &mut ui_measurer);
+        }
+        // The panel of the debugger is at the bottom of the window as well.
+        if let Some(panel) = chrome.debug {
+            debug::draw_panel(&mut scene, viewport, size, &panel);
+        }
     }
 
     scene
@@ -13313,5 +13396,42 @@ mod tests {
         app.open_file(&file);
         let said = app.status.clone().unwrap_or_default();
         assert!(said.contains("没有记住"), "got {said}");
+    }
+
+    #[test]
+    fn the_console_says_why_it_cannot_open_without_a_session() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        assert!(app.run_named_command("debug.console"));
+        assert!(app.console.is_none(), "no session, no console");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.contains("没有调试会话"), "got {said}");
+    }
+
+    #[test]
+    fn the_console_takes_the_keys_while_it_is_open() {
+        let mut app = app_with_body("one two");
+        app.console = Some(Console::new());
+        // A letter goes into the console, not into the document.
+        assert!(app.handle_console_key(&character("x"), Some("x")));
+        assert_eq!(
+            app.console.as_ref().expect("the console is open").input().field().text(),
+            "x"
+        );
+        assert_eq!(app.editor().text(), "one two", "the document is untouched");
+        // Esc closes it.
+        app.console = Some(Console::new());
+        assert!(app.handle_console_key(&named(NamedKey::Escape), None));
+        assert!(app.console.is_none(), "the console is closed");
+    }
+
+    #[test]
+    fn another_panel_does_not_open_over_the_console() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.console = Some(Console::new());
+        // Ctrl+Shift+F asks for the search panel: the console is a panel of
+        // its own, and a second one must not open over it.
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert!(!app.run_the_command_of_the_key(&character("f")));
+        assert!(app.search.is_none(), "the search panel stays closed");
     }
 }

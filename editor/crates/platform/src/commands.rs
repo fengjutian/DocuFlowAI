@@ -384,6 +384,7 @@ pub fn default_registry() -> CommandRegistry {
         command("debug.start", "开始调试", "调试", "f5", When::Always),
         command("debug.stop", "结束调试", "调试", "f8", When::Always),
         command("debug.evaluate", "调试表达式求值", "调试", "ctrl+shift+i", When::Always),
+        command("debug.console", "调试控制台", "调试", "ctrl+alt+c", When::Always),
         command("agent.startTurn", "把当前内容交给 Agent", "Agent", "ctrl+m", When::Always),
     ];
     for command in commands {
