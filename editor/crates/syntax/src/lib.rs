@@ -16,6 +16,7 @@
 pub mod highlight;
 pub mod language;
 pub mod policy;
+pub mod symbols;
 pub mod worker;
 
 use std::ops::Range;
@@ -26,6 +27,7 @@ use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingI
 pub use highlight::{Highlight, HighlightKind};
 pub use language::Language;
 pub use policy::HighlightPolicy;
+pub use symbols::{Symbol, SymbolKind, SymbolScanner, symbols_of_text};
 pub use worker::{Outcome, SyntaxWorker};
 
 /// The syntax tree of a document, and the highlights it gives.

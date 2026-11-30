@@ -33,6 +33,7 @@ mod settings;
 mod shell;
 mod sidebar;
 mod status_bar;
+mod symbol_panel;
 mod task;
 #[cfg(test)]
 mod testing;
@@ -59,7 +60,7 @@ use codeweaver_syntax::Language;
 use codeweaver_text::{Bias, TextOffset};
 use codeweaver_ui::TextMeasurer;
 use codeweaver_workspace::{
-    ChangeDetector, Document, ExternalChange, FileForest, SearchHit, Workspace,
+    ChangeDetector, Document, ExternalChange, FileForest, SearchHit, SymbolEntry, Workspace,
 };
 use codeweaver_workbench::{close_decision, CloseDecision, Tab, TabBar, TabId};
 use code_action::ActionPopup;
@@ -86,6 +87,7 @@ use session::Session;
 use settings::{KeyRow, Kind as SettingKind, Settings};
 use sidebar::{Action as SideBarAction, Row as SideBarRow};
 use status_bar::StatusBar;
+use symbol_panel::{SymbolCommand, SymbolPanel};
 use task::{Task, TaskOutput, TaskPanel, TaskState};
 use workspace_box::{RootBox, RootItem};
 use zoom::Zoom;
@@ -318,6 +320,8 @@ pub struct NativeApplication {
     terminal_history: Vec<String>,
     /// The panel that finds text in the files of the project, when it is open.
     search: Option<SearchPanel>,
+    /// The panel that lists the symbols of the project, when it is open.
+    symbol_panel: Option<SymbolPanel>,
     /// The text that was in the box the last time.
     ///
     /// It is kept so that the person who searches twice does not have to
@@ -699,6 +703,7 @@ impl NativeApplication {
             terminal_has_focus: false,
             terminal_history: Vec::new(),
             search: None,
+            symbol_panel: None,
             search_needle: String::new(),
             search_hits: Vec::new(),
             renaming: None,
@@ -4839,6 +4844,7 @@ impl NativeApplication {
             || self.palette.is_some()
             || self.developer.is_some()
             || self.search.is_some()
+            || self.symbol_panel.is_some()
             || self.breakpoint_condition.is_some()
             || self.debug_expression.is_some()
             || self.git_box.is_some()
@@ -6179,6 +6185,7 @@ impl NativeApplication {
             "workspace.save" => self.save_the_workspace(),
             "workspace.addFolder" => self.open_the_add_folder_box(),
             "workspace.removeFolder" => self.open_the_remove_root_box(),
+            "workspace.gotoSymbol" => self.open_symbol_panel(),
             "editor.format" => self.request_format(),
             "editor.rename" => self.open_rename_box(),
             "editor.codeAction" => self.request_code_action(),
@@ -6614,13 +6621,119 @@ impl NativeApplication {
         });
     }
 
+    /// Handles the keys of the panel that lists the symbols.
+    ///
+    /// Ctrl+Shift+O opens the panel. While the panel is open it takes every
+    /// key: nothing may happen behind it that the user cannot see.
+    fn handle_symbol_panel_key<T: AsRef<str>>(&mut self, key: &Key<T>, text: Option<&str>) -> bool {
+        let Some(mut panel) = self.symbol_panel.take() else {
+            // The panel is not open: Ctrl+Shift+O opens it.
+            // A panel that takes every key does not open over another one.
+            if self.a_modal_is_open() {
+                return false;
+            }
+            if !(self.modifiers.control_key() && self.modifiers.shift_key()) {
+                return false;
+            }
+            let Some(letter) = key_letter(key) else {
+                return false;
+            };
+            if letter.eq_ignore_ascii_case(&'o') {
+                self.open_symbol_panel();
+                return true;
+            }
+            return false;
+        };
+
+        match panel.handle_key(key, text, self.modifiers.control_key()) {
+            SymbolCommand::None => {}
+            SymbolCommand::Close => {
+                self.status = Some("关掉了符号面板".to_owned());
+                // The panel goes away and is not put back.
+                return true;
+            }
+            SymbolCommand::Open(entry) => {
+                let place = panel.place_of(&entry);
+                self.open_symbol_entry(&entry, &place);
+                return true;
+            }
+        }
+        // The panel says how many symbols there are and how many of them
+        // pass the filter: that is what the person is looking at.
+        self.status = Some(panel.status().to_owned());
+        self.symbol_panel = Some(panel);
+        true
+    }
+
+    /// Opens the panel that lists the symbols of the project.
+    ///
+    /// The folders that are looked in are the ones the search looks in: the
+    /// folders of the workspace that is open, or the folder of the open file.
+    fn open_symbol_panel(&mut self) {
+        let roots = self.the_roots_to_search();
+        if roots.is_empty() {
+            self.status = Some("没有打开的文件，不知道在哪儿找".to_owned());
+            return;
+        }
+        let where_ = if roots.len() > 1 {
+            format!("在 {} 个文件夹里找：", roots.len())
+        } else {
+            String::new()
+        };
+        self.take_the_keyboard_from_the_terminal();
+        self.symbol_panel = Some(SymbolPanel::new(roots));
+        self.status = Some(format!(
+            "{where_}写要找的符号的名字，↑↓ 挑一个，回车打开；{}",
+            symbol_panel::HINT
+        ));
+    }
+
+    /// Opens the file a symbol is in, and puts the caret on its line.
+    fn open_symbol_entry(&mut self, entry: &SymbolEntry, place: &str) {
+        if !self.open_file(&entry.path) {
+            return;
+        }
+        let pane = &mut self.panes[front_tab(&self.groups)];
+        let line = entry.line.saturating_sub(1);
+        let offset = pane.editor.buffer().line_range(line).start;
+        pane.editor.set_carets(&[offset]);
+        // The line of the symbol is scrolled into the picture: a place that
+        // is not on the screen is not opened.
+        let scale_factor = self
+            .window
+            .as_ref()
+            .map(|window| window.scale_factor())
+            .unwrap_or(1.0);
+        self.keep_caret_visible(scale_factor);
+        self.status = Some(format!(
+            "打开了 {place} 的第 {} 行（{} {}）",
+            entry.line,
+            entry.kind.name(),
+            entry.name
+        ));
+    }
+
+    /// Collects the index of the symbols, if it has come.
+    ///
+    /// The index is built on a thread of its own, so the window has to wake
+    /// up to hear what it found.
+    fn pump_symbol_panel(&mut self) -> bool {
+        let Some(panel) = self.symbol_panel.as_mut() else {
+            return false;
+        };
+        let arrived = panel.pump();
+        if arrived {
+            self.status = Some(panel.status().to_owned());
+        }
+        arrived
+    }
+
     /// The folders the search looks in.
     ///
     /// A workspace that is open names the folders of the project, and the
     /// search looks in every one of them. A project without a workspace has
     /// one folder: the one the open file belongs to.
-    fn the_roots_to_search(&self) -> Vec<PathBuf> {
-        if let Some(workspace) = self.open_workspace.as_ref() {
+    fn the_roots_to_search(&self) -> Vec<PathBuf> {        if let Some(workspace) = self.open_workspace.as_ref() {
             let roots: Vec<PathBuf> = workspace
                 .roots
                 .iter()
@@ -6842,6 +6955,12 @@ impl ApplicationHandler for NativeApplication {
         {
             window.request_redraw();
         }
+        // The index of the symbols is built on a thread of its own too.
+        if self.pump_symbol_panel()
+            && let Some(window) = self.window.as_ref()
+        {
+            window.request_redraw();
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             std::time::Instant::now() + Duration::from_millis(100),
         ));
@@ -7009,6 +7128,12 @@ impl ApplicationHandler for NativeApplication {
                 // Ctrl+Shift+F opens the panel that finds text in the files.
                 // While the panel is open it takes every key.
                 if self.handle_search_key(&event.logical_key.as_ref(), event.text.as_deref()) {
+                    window.request_redraw();
+                    return;
+                }
+                // Ctrl+Shift+O opens the panel that lists the symbols of the
+                // project. While the panel is open it takes every key.
+                if self.handle_symbol_panel_key(&event.logical_key.as_ref(), event.text.as_deref()) {
                     window.request_redraw();
                     return;
                 }
@@ -7332,6 +7457,7 @@ impl ApplicationHandler for NativeApplication {
                         add_folder: self.add_folder_box.as_ref(),
                         remove_root: self.remove_root_box.as_ref(),
                         search: self.search.as_ref(),
+            symbol_panel: self.symbol_panel.as_ref(),
                         palette: self.palette.as_ref(),
                         developer: self.developer.as_ref(),
                         developer_lines: developer_lines.as_deref().unwrap_or(&[]),
@@ -7503,6 +7629,8 @@ struct Chrome<'a> {
     remove_root: Option<&'a RootBox>,
     /// The panel that finds text in the files, when it is open.
     search: Option<&'a SearchPanel>,
+    /// The panel that lists the symbols of the project, when it is open.
+    symbol_panel: Option<&'a SymbolPanel>,
     /// The panel that lists the commands, when it is open.
     palette: Option<&'a CommandPalette>,
     /// The panel that shows what the editor is doing inside, when it is open.
@@ -7958,6 +8086,11 @@ fn build_scene(
     // the body as well: it is a list of the roots, and the picked one is the
     // one that goes.
     push_root_box(&mut scene, size, body, chrome.remove_root, &mut ui_measurer);
+
+    // The panel that lists the symbols floats over the body as well.
+    if let Some(panel) = chrome.symbol_panel {
+        symbol_panel::draw_panel(&mut scene, viewport, size, body, panel, &mut ui_measurer);
+    }
 
     // The list of completions floats under the caret. It belongs to the column
     // that has the keyboard: the caret is in that column.
@@ -9709,6 +9842,108 @@ mod tests {
             2,
             "the whole project is searched, not one folder"
         );
+    }
+
+    /// An application with a file that is open, and the panel of the symbols
+    /// open on it.
+    fn app_with_symbols() -> NativeApplication {
+        let directory = scratch_project("symbol-app");
+        let file = directory.join("main.rs");
+        fs::write(&file, "fn first() {}\nfn second() {}\n").unwrap();
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        app.handle_symbol_panel_key(&character("o"), None);
+        app.modifiers = ModifiersState::default();
+        app
+    }
+
+    /// Waits for the index of the symbols to come in.
+    fn wait_for_the_symbols(app: &mut NativeApplication) {
+        for _ in 0..200 {
+            if app.pump_symbol_panel() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_symbol_key_opens_the_panel() {
+        let app = app_with_symbols();
+        assert!(app.symbol_panel.is_some(), "the panel of the symbols is open");
+    }
+
+    #[test]
+    fn the_command_of_the_symbols_opens_the_panel() {
+        let directory = scratch_project("symbol-app-command");
+        let file = directory.join("main.rs");
+        fs::write(&file, "fn first() {}\n").unwrap();
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+        app.run_named_command("workspace.gotoSymbol");
+        assert!(app.symbol_panel.is_some(), "the panel of the symbols is open");
+    }
+
+    #[test]
+    fn the_panel_of_the_symbols_takes_the_keys_while_it_is_open() {
+        let mut app = app_with_symbols();
+        assert!(app.handle_symbol_panel_key(&character("s"), Some("s")));
+        let panel = app.symbol_panel.as_ref().expect("the panel is open");
+        assert_eq!(panel.field().text(), "s");
+    }
+
+    #[test]
+    fn the_escape_key_closes_the_panel_of_the_symbols() {
+        let mut app = app_with_symbols();
+        assert!(app.handle_symbol_panel_key(&named(NamedKey::Escape), None));
+        assert!(app.symbol_panel.is_none());
+    }
+
+    #[test]
+    fn the_panel_of_the_symbols_does_not_open_without_a_file() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        app.handle_symbol_panel_key(&character("o"), None);
+        assert!(app.symbol_panel.is_none(), "no panel is opened");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(
+            said.contains("没有打开的文件"),
+            "the reason is said out loud, got {said}"
+        );
+    }
+
+    #[test]
+    fn the_symbol_is_opened_where_it_is_defined() {
+        let mut app = app_with_symbols();
+        wait_for_the_symbols(&mut app);
+        for letter in ["s", "e", "c", "o", "n", "d"] {
+            app.handle_symbol_panel_key(&character(letter), Some(letter));
+        }
+        assert!(app.handle_symbol_panel_key(&named(NamedKey::Enter), None));
+        let expected = app.editor().buffer().line_range(1).start.0;
+        assert_eq!(
+            app.editor().caret().0,
+            expected,
+            "the caret is on the line the symbol is defined on"
+        );
+    }
+
+    #[test]
+    fn the_symbols_of_a_workspace_are_all_in_the_panel() {
+        let (directory, file) = a_workspace_file("symbol-in-a-workspace");
+        fs::write(directory.join("first").join("one.rs"), "fn from_one() {}\n").unwrap();
+        fs::write(directory.join("second").join("two.rs"), "fn from_two() {}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+        app.run_named_command("workspace.gotoSymbol");
+        wait_for_the_symbols(&mut app);
+        let panel = app.symbol_panel.as_ref().expect("the panel is open");
+        let names: Vec<&str> = panel
+            .shown()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert!(names.contains(&"from_one"), "the first root is in it: {names:?}");
+        assert!(names.contains(&"from_two"), "the second root is in it: {names:?}");
     }
 
     #[test]

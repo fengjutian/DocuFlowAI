@@ -368,6 +368,7 @@ pub fn default_registry() -> CommandRegistry {
         command("editor.addWordCursor", "在下一个同样的词上加光标", "编辑", "ctrl+d", When::Always),
         command("search.findInFiles", "在工程中搜索", "搜索", "ctrl+shift+f", When::HasFile),
         command("search.replaceInFiles", "在工程中替换", "搜索", "ctrl+shift+h", When::HasFile),
+        command("workspace.gotoSymbol", "在工作区里找符号", "搜索", "ctrl+shift+o", When::Always),
         command("terminal.toggle", "打开终端", "终端", "ctrl+shift+t", When::Always),
         command("terminal.runCommand", "运行命令…", "终端", "ctrl+shift+u", When::Always),
         command("task.build", "运行构建任务", "终端", "ctrl+shift+b", When::HasFile),

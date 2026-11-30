@@ -14,12 +14,18 @@
 //! changed on disk while they were open.
 //!
 //! A third service lives beside them: [`search`], which finds text in the
-//! files of the project.
+//! files of the project, and [`index`], which writes down the symbols that
+//! the project defines.
 
+pub mod index;
 pub mod search;
 pub mod tree;
 pub mod watch;
 
+#[cfg(test)]
+mod testing;
+
+pub use index::{IndexOptions, SymbolEntry, SymbolIndex};
 pub use search::{SearchHit, SearchOptions, SearchResults};
 pub use tree::{FileForest, FileTree, NodeKind, TreeNode};
 pub use watch::{ChangeDetector, ExternalChange};

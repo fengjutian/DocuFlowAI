@@ -21,6 +21,17 @@ const CPP: &str = include_str!("../queries/cpp.scm");
 /// The queries of Go.
 const GO: &str = include_str!("../queries/go.scm");
 
+/// The queries of the symbols of Rust.
+const RUST_TAGS: &str = include_str!("../queries/rust_tags.scm");
+/// The queries of the symbols of Python.
+const PYTHON_TAGS: &str = include_str!("../queries/python_tags.scm");
+/// The queries of the symbols of JavaScript.
+const JAVASCRIPT_TAGS: &str = include_str!("../queries/javascript_tags.scm");
+/// The queries of the symbols that TypeScript adds to the ones of JavaScript.
+const TYPESCRIPT_TAGS: &str = include_str!("../queries/typescript_tags.scm");
+/// The queries of the symbols of Go.
+const GO_TAGS: &str = include_str!("../queries/go_tags.scm");
+
 /// A language that the editor can highlight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
@@ -113,6 +124,24 @@ impl Language {
             Language::C => vec![C],
             Language::Cpp => vec![C, CPP],
             Language::Go => vec![GO],
+        }
+    }
+
+    /// The queries that say what is defined in the language.
+    ///
+    /// A language can need more than one file, the same way the queries of
+    /// the colours do. A language that has no such query has no symbols:
+    /// JSON holds no names, and the functions of C are buried under a pile
+    /// of declarators that is not worth digging through yet.
+    pub fn tag_queries(self) -> Vec<&'static str> {
+        match self {
+            Language::Rust => vec![RUST_TAGS],
+            Language::Python => vec![PYTHON_TAGS],
+            Language::JavaScript => vec![JAVASCRIPT_TAGS],
+            Language::TypeScript | Language::Tsx => vec![JAVASCRIPT_TAGS, TYPESCRIPT_TAGS],
+            Language::Json => Vec::new(),
+            Language::C | Language::Cpp => Vec::new(),
+            Language::Go => vec![GO_TAGS],
         }
     }
 }
