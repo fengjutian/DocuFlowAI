@@ -1020,7 +1020,14 @@ impl NativeApplication {
         for (index, pane) in self.panes.iter().enumerate() {
             if let Some(document) = pane.document.as_ref() {
                 places[index] = Some(files.len());
-                files.push(document.path().to_string_lossy().to_string());
+                // The place inside the file is part of the session: the
+                // person comes back to the line they were reading, not to
+                // the top of the file.
+                files.push(session::OpenFile {
+                    path: document.path().to_string_lossy().to_string(),
+                    caret: Some(pane.editor.caret().0 as u64),
+                    scroll: Some(pane.view.view.first_line as u64),
+                });
             }
         }
         let mut columns = Vec::new();
@@ -1078,7 +1085,7 @@ impl NativeApplication {
         self.drop_the_empty_start();
         let mut places: Vec<Option<usize>> = Vec::new();
         for file in &session.files {
-            let path = PathBuf::from(file);
+            let path = PathBuf::from(&file.path);
             if !path.is_file() {
                 notes.push(format!("会话里的 {} 不在了", path.display()));
                 places.push(None);
@@ -1097,6 +1104,12 @@ impl NativeApplication {
                 places.push(place);
             } else {
                 places.push(Some(self.tabs.len() - 1));
+            }
+            // The caret and the first line of the file are put back as soon
+            // as the file is open: the lines are the same lines the text on
+            // disk has, and the pane is the one the tab was just made for.
+            if let Some(place) = places.last().copied().flatten() {
+                self.restore_the_reading_place(place, file);
             }
         }
         if !session.columns.is_empty() {
@@ -1134,6 +1147,31 @@ impl NativeApplication {
         }
         self.save_session();
         notes
+    }
+
+    /// Puts the caret and the first line of a file back.
+    ///
+    /// The file on disk may have changed since the session was written — a
+    /// place that is past its end is brought inside it, and a caret that
+    /// would fall inside a character is moved back to the start of that
+    /// character. A place that cannot be put back is not a reason to refuse
+    /// to open the file.
+    fn restore_the_reading_place(&mut self, index: usize, file: &session::OpenFile) {
+        let Some(pane) = self.panes.get_mut(index) else {
+            return;
+        };
+        let text = pane.editor.text();
+        if let Some(caret) = file.caret {
+            let mut caret = (caret as usize).min(text.len());
+            while caret > 0 && !text.is_char_boundary(caret) {
+                caret -= 1;
+            }
+            pane.editor.set_carets(&[TextOffset(caret)]);
+        }
+        if let Some(scroll) = file.scroll {
+            let lines = pane.editor.buffer().line_count();
+            pane.view.view.first_line = (scroll as usize).min(lines.saturating_sub(1));
+        }
     }
 
     /// Starts remembering the shape of the window in the file of the user.
@@ -6982,7 +7020,13 @@ impl ApplicationHandler for NativeApplication {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // The shape of the window, and the place the person was
+                // reading, are written one last time: the caret moves without
+                // a change of the layout, so this is the moment it is known.
+                self.save_session();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size);
@@ -13003,8 +13047,8 @@ mod tests {
         let session = Session {
             workspace: None,
             files: vec![
-                first.to_string_lossy().to_string(),
-                second.to_string_lossy().to_string(),
+                session::OpenFile::new(first.to_string_lossy().to_string()),
+                session::OpenFile::new(second.to_string_lossy().to_string()),
             ],
             columns: vec![session::Column {
                 tabs: vec![0, 1],
@@ -13040,8 +13084,8 @@ mod tests {
         let session = Session {
             workspace: None,
             files: vec![
-                first.to_string_lossy().to_string(),
-                second.to_string_lossy().to_string(),
+                session::OpenFile::new(first.to_string_lossy().to_string()),
+                session::OpenFile::new(second.to_string_lossy().to_string()),
             ],
             columns: vec![
                 session::Column {
@@ -13097,8 +13141,8 @@ mod tests {
         let session = Session {
             workspace: None,
             files: vec![
-                missing.to_string_lossy().to_string(),
-                there.to_string_lossy().to_string(),
+                session::OpenFile::new(missing.to_string_lossy().to_string()),
+                session::OpenFile::new(there.to_string_lossy().to_string()),
             ],
             columns: vec![session::Column {
                 tabs: vec![0, 1],
@@ -13125,9 +13169,10 @@ mod tests {
 
         let loaded = session::read(&path);
         assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        assert_eq!(loaded.session.files.len(), 1);
         assert_eq!(
-            loaded.session.files,
-            vec![file.to_string_lossy().to_string()]
+            loaded.session.files[0].path,
+            file.to_string_lossy().to_string()
         );
     }
 
@@ -13143,6 +13188,115 @@ mod tests {
             !directory.join(session::FILE_NAME).exists(),
             "nothing was written"
         );
+    }
+
+    #[test]
+    fn resuming_puts_the_caret_and_the_scroll_back() {
+        let directory = scratch_dir("session-place");
+        let file = directory.join("notes.txt");
+        let text: String = (0..20).map(|line| format!("line {line}\n")).collect();
+        fs::write(&file, &text).expect("the file is written");
+        // The caret is on the fifth line of the file, and the window was
+        // scrolled to the ninth one.
+        let caret = text.find("line 4").expect("the line is there") + 2;
+
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        let session = Session {
+            workspace: None,
+            files: vec![session::OpenFile {
+                path: file.to_string_lossy().to_string(),
+                caret: Some(caret as u64),
+                scroll: Some(9),
+            }],
+            columns: vec![session::Column {
+                tabs: vec![0],
+                front: 0,
+            }],
+            active: 0,
+        };
+        let notes = app.resume(&session);
+        assert!(notes.is_empty(), "got {notes:?}");
+        assert_eq!(app.panes[0].editor.caret().0, caret, "the caret is back");
+        assert_eq!(app.panes[0].view.view.first_line, 9, "the scroll is back");
+        assert!(!app.panes[0].is_dirty(), "putting the caret back is not an edit");
+    }
+
+    #[test]
+    fn a_place_past_the_end_of_the_file_is_brought_inside_it() {
+        let directory = scratch_dir("session-place-past");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "one\ntwo\n").expect("the file is written");
+
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        let session = Session {
+            workspace: None,
+            files: vec![session::OpenFile {
+                path: file.to_string_lossy().to_string(),
+                caret: Some(9999),
+                scroll: Some(9999),
+            }],
+            columns: vec![session::Column {
+                tabs: vec![0],
+                front: 0,
+            }],
+            active: 0,
+        };
+        let notes = app.resume(&session);
+        assert!(notes.is_empty(), "got {notes:?}");
+        assert_eq!(app.panes[0].editor.caret().0, "one\ntwo\n".len());
+        assert_eq!(
+            app.panes[0].view.view.first_line,
+            2,
+            "the last line of the file is the last place the window can show"
+        );
+    }
+
+    #[test]
+    fn a_caret_inside_a_character_is_moved_back_to_its_start() {
+        let directory = scratch_dir("session-place-inside");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "中文\n").expect("the file is written");
+
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        let session = Session {
+            workspace: None,
+            files: vec![session::OpenFile {
+                path: file.to_string_lossy().to_string(),
+                // The second byte of the first character: not a place a
+                // caret can be.
+                caret: Some(1),
+                scroll: None,
+            }],
+            columns: vec![session::Column {
+                tabs: vec![0],
+                front: 0,
+            }],
+            active: 0,
+        };
+        app.resume(&session);
+        assert_eq!(app.panes[0].editor.caret().0, 0);
+    }
+
+    #[test]
+    fn the_session_says_where_the_caret_and_the_scroll_are() {
+        let directory = scratch_dir("session-place-write");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "one\ntwo\nthree\n").expect("the file is written");
+
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+        // The editor was born with an empty tab; the file is the second pane.
+        let index = app
+            .panes
+            .iter()
+            .position(|pane| pane.document.is_some())
+            .expect("the file is open");
+        app.panes[index].editor.set_carets(&[TextOffset(5)]);
+        app.panes[index].view.view.first_line = 2;
+
+        let session = app.session();
+        assert_eq!(session.files[0].caret, Some(5));
+        assert_eq!(session.files[0].scroll, Some(2));
     }
 
     #[test]

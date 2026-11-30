@@ -13,6 +13,16 @@ use winit::{dpi::PhysicalSize, window::Window};
 
 const RECT_SHADER: &str = include_str!("rect.wgsl");
 
+/// The font the icons of the chrome are drawn with.
+///
+/// It is Codicons, the icon font of Visual Studio Code: the file sits next to
+/// its license in `editor/assets/codicons`, and the codepoints the editor
+/// uses are written down in the icons of the platform layer.
+const ICON_FONT: &[u8] = include_bytes!("../../../assets/codicons/codicon.ttf");
+
+/// The name the icon font calls itself by.
+const ICON_FAMILY: &str = "codicon";
+
 #[derive(Debug, Error)]
 pub enum RendererError {
     #[error("failed to create the GPU surface: {0}")]
@@ -249,8 +259,14 @@ impl Default for TextShaper {
 
 impl TextShaper {
     pub fn new() -> Self {
+        let mut font_system = FontSystem::new();
+        // The icon font is not installed on the machine: it is part of the
+        // editor, and it is loaded from memory every time the editor starts.
+        font_system
+            .db_mut()
+            .load_font_data(ICON_FONT.to_vec());
         TextShaper {
-            font_system: FontSystem::new(),
+            font_system,
             shapes: ShapeCache::new(),
         }
     }
@@ -360,6 +376,7 @@ fn shape_text(
         &Attrs::new().family(match family {
             TextFamily::SansSerif => Family::SansSerif,
             TextFamily::Monospace => Family::Monospace,
+            TextFamily::Icon => Family::Name(ICON_FAMILY),
         }),
         Shaping::Advanced,
     );
@@ -787,5 +804,40 @@ mod tests {
         let measured = shaper.measure("", FONT_SIZE, TextFamily::Monospace);
         assert_eq!(measured.width, 0.0);
         assert_eq!(measured.boundaries, vec![0.0]);
+    }
+
+    #[test]
+    fn an_icon_is_one_em_wide_on_the_icon_font() {
+        let mut shaper = TextShaper::new();
+        // The codepoint the platform layer draws the search lens with. The
+        // font of the icons is part of the editor, and its glyphs are one em
+        // wide: a glyph that does not come out that wide means the font did
+        // not load and the text font answered instead.
+        let measured = shaper.measure("\u{ea6d}", FONT_SIZE, TextFamily::Icon);
+        assert!(
+            (measured.width - FONT_SIZE).abs() < 0.5,
+            "the icon is {} wide, the em is {FONT_SIZE}",
+            measured.width
+        );
+    }
+
+    #[test]
+    fn every_icon_of_the_chrome_has_a_glyph_in_the_font() {
+        let mut shaper = TextShaper::new();
+        // A glyph that is not in the font still has an advance in the
+        // fallback face, so the width is what tells them apart: every glyph
+        // of the icon font is exactly one em wide.
+        for glyph in [
+            '\u{eaf0}', '\u{ea6d}', '\u{ea68}', '\u{eb91}', '\u{eae6}', '\u{eae9}',
+            '\u{eb51}', '\u{ec5e}', '\u{eaea}', '\u{eb57}', '\u{ea7b}', '\u{ebf3}',
+            '\u{eab4}', '\u{eab6}', '\u{eab7}', '\u{eab5}',
+        ] {
+            let measured = shaper.measure(&glyph.to_string(), FONT_SIZE, TextFamily::Icon);
+            assert!(
+                (measured.width - FONT_SIZE).abs() < 0.5,
+                "glyph {glyph:?} is {} wide, the em is {FONT_SIZE}",
+                measured.width
+            );
+        }
     }
 }

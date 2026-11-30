@@ -98,6 +98,11 @@ pub enum TextFamily {
     #[default]
     SansSerif,
     Monospace,
+    /// The glyphs of the icon font of the editor: Codicons.
+    ///
+    /// The text of a run in this family is a codepoint of the font, not a
+    /// word: the run is as wide as one icon and is drawn on its own.
+    Icon,
 }
 
 #[derive(Clone, Debug, PartialEq)]

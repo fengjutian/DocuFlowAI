@@ -7,7 +7,10 @@
 //! ```json
 //! {
 //!   "workspace": "C:\\work\\project.code-workspace",
-//!   "files": ["C:\\work\\project\\src\\main.rs", "C:\\work\\notes.md"],
+//!   "files": [
+//!     { "path": "C:\\work\\project\\src\\main.rs", "caret": 1834, "scroll": 42 },
+//!     { "path": "C:\\work\\notes.md", "caret": 0, "scroll": 0 }
+//!   ],
 //!   "columns": [
 //!     { "tabs": [0], "front": 0 },
 //!     { "tabs": [1], "front": 0 }
@@ -18,7 +21,12 @@
 //!
 //! The files are the paths on disk, in the order of the tab strip; a column
 //! names its tabs by their place in that list. What the person was reading is
-//! the tab in front of the active column.
+//! the tab in front of the active column, and inside a file it is the caret
+//! (in bytes) and the first line that was on screen.
+//!
+//! A file may be written as a bare path instead of an object: that is what
+//! the first version of the file did, and a session written by it is still
+//! read — only without the place inside the files.
 //!
 //! The module knows nothing about the window: it reads and writes a shape and
 //! says what is wrong with it. Opening the files, and putting them in their
@@ -41,13 +49,52 @@ pub struct Column {
     pub front: usize,
 }
 
+/// One file that was open, and the place in it the person was reading.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenFile {
+    /// The path on disk.
+    pub path: String,
+    /// The caret, in bytes from the start of the file, when it was known.
+    pub caret: Option<u64>,
+    /// The first line that was on screen, counted from zero, when it was
+    /// known.
+    pub scroll: Option<u64>,
+}
+
+impl OpenFile {
+    /// A file with no place remembered.
+    pub fn new(path: impl Into<String>) -> Self {
+        OpenFile {
+            path: path.into(),
+            caret: None,
+            scroll: None,
+        }
+    }
+}
+
+impl From<&str> for OpenFile {
+    fn from(path: &str) -> Self {
+        OpenFile::new(path)
+    }
+}
+
+impl From<String> for OpenFile {
+    fn from(path: String) -> Self {
+        OpenFile {
+            path,
+            caret: None,
+            scroll: None,
+        }
+    }
+}
+
 /// The shape of the window: what was open, and how it was laid out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     /// The workspace file that was open, when one was.
     pub workspace: Option<String>,
     /// The files that were open, in the order of the tab strip.
-    pub files: Vec<String>,
+    pub files: Vec<OpenFile>,
     /// The columns of the window, from left to right.
     pub columns: Vec<Column>,
     /// Which column had the keyboard.
@@ -122,24 +169,35 @@ pub fn parse(text: &str) -> Loaded {
         }
     };
 
-    let mut files: Vec<String> = Vec::new();
+    let mut files: Vec<OpenFile> = Vec::new();
     match object.get("files") {
         None => {}
         Some(Value::Array(items)) => {
             for (index, item) in items.iter().enumerate() {
-                match item.as_str() {
-                    Some(path) if !path.is_empty() => {
-                        if files.iter().any(|kept| kept == path) {
-                            errors.push(format!(
-                                "第 {} 个文件 {path} 写了两次，只记一次",
-                                index + 1
-                            ));
-                        } else {
-                            files.push(path.to_owned());
-                        }
+                let number = index + 1;
+                let (path, caret, scroll) = match item {
+                    Value::String(path) => (Some(path.as_str()), None, None),
+                    Value::Object(entry) => {
+                        let path = entry.get("path").and_then(Value::as_str);
+                        let caret = number_in(entry, "caret", number, &mut errors);
+                        let scroll = number_in(entry, "scroll", number, &mut errors);
+                        (path, caret, scroll)
                     }
-                    _ => errors.push(format!("第 {} 个文件不是一个路径", index + 1)),
+                    _ => (None, None, None),
+                };
+                let Some(path) = path.filter(|path| !path.is_empty()) else {
+                    errors.push(format!("第 {number} 个文件不是一个路径"));
+                    continue;
+                };
+                if files.iter().any(|kept| kept.path == path) {
+                    errors.push(format!("第 {number} 个文件 {path} 写了两次，只记一次"));
+                    continue;
                 }
+                files.push(OpenFile {
+                    path: path.to_owned(),
+                    caret,
+                    scroll,
+                });
             }
         }
         Some(_) => errors.push("files 不是一个列表".to_owned()),
@@ -255,6 +313,31 @@ pub fn parse(text: &str) -> Loaded {
     }
 }
 
+/// Reads one of the numbers of a file: its caret or its first line.
+///
+/// A number that is missing or null means "not known" — the first version of
+/// the file did not write them. A value that is there and is not a number is
+/// **named**, and the place is left as not known.
+fn number_in(
+    entry: &serde_json::Map<String, Value>,
+    key: &str,
+    number: usize,
+    errors: &mut Vec<String>,
+) -> Option<u64> {
+    match entry.get(key) {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(value) => Some(value),
+            None => {
+                errors.push(format!(
+                    "第 {number} 个文件的 {key} 不是一个数字，没有用上"
+                ));
+                None
+            }
+        },
+    }
+}
+
 /// Reads the shape from a file.
 ///
 /// A file that is not there is not a mistake: it is the first run, and the
@@ -296,9 +379,20 @@ pub fn write(path: &Path, session: &Session) -> Result<(), String> {
             })
         })
         .collect();
+    let files: Vec<Value> = session
+        .files
+        .iter()
+        .map(|file| {
+            json!({
+                "path": file.path,
+                "caret": file.caret,
+                "scroll": file.scroll,
+            })
+        })
+        .collect();
     let value = json!({
         "workspace": session.workspace,
-        "files": session.files,
+        "files": files,
         "columns": columns,
         "active": session.active,
     });
@@ -425,9 +519,45 @@ mod tests {
     #[test]
     fn a_file_that_is_written_twice_is_named() {
         let loaded = parse(r#"{ "files": ["a.rs", "a.rs"] }"#);
-        assert_eq!(loaded.session.files, vec!["a.rs".to_owned()]);
+        assert_eq!(loaded.session.files.len(), 1);
+        assert_eq!(loaded.session.files[0].path, "a.rs");
         assert!(
             loaded.errors.iter().any(|error| error.contains("两次")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn a_file_may_be_written_as_a_bare_path() {
+        // The first version of the file wrote the paths as strings. A session
+        // written by it is still read, without the place inside the files.
+        let loaded = parse(r#"{ "files": ["a.rs"] }"#);
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        assert_eq!(loaded.session.files[0].path, "a.rs");
+        assert_eq!(loaded.session.files[0].caret, None);
+        assert_eq!(loaded.session.files[0].scroll, None);
+    }
+
+    #[test]
+    fn the_place_inside_a_file_is_read_when_it_is_there() {
+        let loaded = parse(
+            r#"{ "files": [{ "path": "a.rs", "caret": 42, "scroll": 7 }] }"#,
+        );
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        assert_eq!(loaded.session.files[0].caret, Some(42));
+        assert_eq!(loaded.session.files[0].scroll, Some(7));
+    }
+
+    #[test]
+    fn a_place_that_is_not_a_number_is_named_and_left_out() {
+        let loaded = parse(
+            r#"{ "files": [{ "path": "a.rs", "caret": "here" }] }"#,
+        );
+        assert_eq!(loaded.session.files[0].caret, None);
+        assert_eq!(loaded.session.files[0].scroll, None);
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("caret")),
             "got {:?}",
             loaded.errors
         );
@@ -439,7 +569,14 @@ mod tests {
         let path = folder.join(FILE_NAME);
         let session = Session {
             workspace: Some("C:\\work\\project.code-workspace".to_owned()),
-            files: vec!["C:\\work\\a.rs".to_owned(), "C:\\work\\b.md".to_owned()],
+            files: vec![
+                OpenFile {
+                    path: "C:\\work\\a.rs".to_owned(),
+                    caret: Some(1834),
+                    scroll: Some(42),
+                },
+                OpenFile::new("C:\\work\\b.md"),
+            ],
             columns: vec![
                 Column {
                     tabs: vec![0],
@@ -470,7 +607,7 @@ mod tests {
     fn an_empty_session_is_known_to_be_empty() {
         assert!(Session::default().is_empty());
         let session = Session {
-            files: vec!["a.rs".to_owned()],
+            files: vec![OpenFile::new("a.rs")],
             ..Session::default()
         };
         assert!(!session.is_empty());

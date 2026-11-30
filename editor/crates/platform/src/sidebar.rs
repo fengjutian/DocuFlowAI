@@ -15,7 +15,7 @@ use codeweaver_render::{Color, FrameScene, Point, Rect, TextFamily, TextStyle};
 use codeweaver_ui::TextMeasurer;
 use codeweaver_workspace::{NodeKind, TreeNode};
 
-use crate::file_icons;
+use crate::{file_icons, icons};
 
 /// The height of the title of a section.
 pub const TITLE_HEIGHT: f32 = 28.0;
@@ -207,17 +207,17 @@ pub fn draw(
             indent
         };
         if row.directory {
-            let marker = if row.expanded { "▾" } else { "▸" };
-            scene.push_text(
-                marker.to_owned(),
+            let marker = if row.expanded {
+                icons::Icon::ChevronDown
+            } else {
+                icons::Icon::ChevronRight
+            };
+            icons::draw(
+                scene,
+                viewport,
                 Rect::new(indent, row.rect.origin.y + 3.0, MARK_WIDTH, 18.0),
-                TextStyle {
-                    clip: viewport,
-                    color: DIRECTORY_COLOR,
-                    font_size: 13.0,
-                    line_height: 18.0,
-                    family: TextFamily::SansSerif,
-                },
+                marker,
+                DIRECTORY_COLOR,
             );
         } else if let Some(kind) = kind {
             // The mark of the file says what kind of file it is.
@@ -361,10 +361,14 @@ mod tests {
             &rows,
             &mut measurer,
         );
-        // The mark of the file is drawn in the colour of its kind.
+        // The mark of the file is drawn in the colour of its kind, as a glyph
+        // of the icon font.
         let code = file_icons::color_of(file_icons::Kind::Code);
         assert!(
-            scene.quads.iter().any(|quad| quad.color == code),
+            scene
+                .glyph_runs
+                .iter()
+                .any(|run| run.color == code && run.family == TextFamily::Icon),
             "the mark of the file is drawn"
         );
     }
@@ -383,9 +387,9 @@ mod tests {
             &mut measurer,
         );
         // The title of the section, the arrow of the folder, the name of the
-        // folder and the name of the file.
-        assert_eq!(scene.glyph_runs.len(), 4);
-        let name = scene.glyph_runs[3].bounds;
+        // folder, the mark of the file and the name of the file.
+        assert_eq!(scene.glyph_runs.len(), 5);
+        let name = scene.glyph_runs[4].bounds;
         assert_eq!(
             name.origin.x,
             panel().origin.x + PADDING + INDENT + MARK_WIDTH

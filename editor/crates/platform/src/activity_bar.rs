@@ -14,7 +14,7 @@ use crate::icons;
 /// The height of one activity on the bar.
 pub const ITEM_HEIGHT: f32 = 48.0;
 /// The size of the icon of an activity.
-const ICON_SIZE: f32 = 20.0;
+const ICON_SIZE: f32 = icons::ACTIVITY_SIZE;
 /// The size of the badge that tells how much there is.
 const BADGE_HEIGHT: f32 = 14.0;
 
@@ -277,110 +277,20 @@ fn draw_icon(
     icon: Rect,
     color: Color,
 ) {
+    icons::draw(scene, viewport, icon, icon_of(activity), color);
+}
+
+/// The glyph of an activity in the icon font.
+///
+/// The names are the ones Codicons gives them: the file tree is `files`, the
+/// debugger is `debug-alt` (the bug with a play mark on it).
+fn icon_of(activity: Activity) -> icons::Icon {
     match activity {
-        Activity::Files => {
-            // A sheet of paper with lines on it.
-            icons::outline(scene, viewport, icon, 1.5, color);
-            for row in 0..3 {
-                let y = icon.origin.y + 5.0 + row as f32 * 4.0;
-                let width = if row == 2 {
-                    icon.size.width * 0.45
-                } else {
-                    icon.size.width * 0.6
-                };
-                scene.push_quad(
-                    Rect::new(icon.origin.x + 3.0, y, width, 1.5),
-                    color,
-                    viewport,
-                );
-            }
-        }
-        Activity::Search => {
-            // A lens with a handle.
-            icons::ring(
-                scene,
-                viewport,
-                Rect::new(icon.origin.x + 1.0, icon.origin.y + 1.0, 13.0, 13.0),
-                6.5,
-                4.0,
-                color,
-            );
-            scene.push_quad(
-                Rect::new(icon.origin.x + 12.0, icon.origin.y + 13.0, 7.0, 2.0),
-                color,
-                viewport,
-            );
-        }
-        Activity::SourceControl => {
-            // A branch: a line with two knots in it.
-            scene.push_quad(
-                Rect::new(icon.origin.x + 3.0, icon.origin.y + 2.0, 2.0, 16.0),
-                color,
-                viewport,
-            );
-            scene.push_quad(
-                Rect::new(icon.origin.x + 3.0, icon.origin.y + 5.0, 9.0, 2.0),
-                color,
-                viewport,
-            );
-            scene.push_quad(
-                Rect::new(icon.origin.x + 10.0, icon.origin.y + 5.0, 2.0, 8.0),
-                color,
-                viewport,
-            );
-            icons::disc(
-                scene,
-                viewport,
-                Rect::new(icon.origin.x + 2.0, icon.origin.y + 1.0, 4.0, 4.0),
-                2.0,
-                color,
-            );
-            icons::disc(
-                scene,
-                viewport,
-                Rect::new(icon.origin.x + 9.0, icon.origin.y + 11.0, 4.0, 4.0),
-                2.0,
-                color,
-            );
-        }
-        Activity::Debug => {
-            // A triangle that points to the right: it runs the program.
-            icons::triangle(
-                scene,
-                viewport,
-                icon.origin.x + 2.0,
-                icon.origin.y + 1.0,
-                icon.size.height - 2.0,
-                true,
-                color,
-            );
-        }
-        Activity::Extensions => {
-            // Four blocks: one of them is apart from the others.
-            let half = (icon.size.width - 5.0) / 2.0;
-            for (column, row) in [(0.0, 0.0), (half + 3.0, 0.0), (0.0, half + 3.0)] {
-                scene.push_quad(
-                    Rect::new(
-                        icon.origin.x + column,
-                        icon.origin.y + row,
-                        half,
-                        half,
-                    ),
-                    color,
-                    viewport,
-                );
-            }
-            scene.push_quad(
-                Rect::new(
-                    icon.origin.x + half + 3.0,
-                    icon.origin.y + half + 3.0,
-                    half,
-                    half,
-                ),
-                color,
-                viewport,
-            );
-        }
+        Activity::Files => icons::Icon::Files,
+        Activity::Search => icons::Icon::Search,
+        Activity::SourceControl => icons::Icon::SourceControl,
+        Activity::Debug => icons::Icon::Debug,
+        Activity::Extensions => icons::Icon::Extensions,
     }
 }
 

@@ -2,11 +2,11 @@
 //!
 //! A column of names says nothing about what the files are: a name does not
 //! say whether it is code, a setting, a piece of text or a picture. The mark
-//! says it, in the colour and the shape of the kind of the file.
+//! says it, in the colour and the glyph of the kind of the file.
 //!
-//! The kind is worked out from the name of the file, and the mark is drawn
-//! with shapes: the editor has no pictures of its own, and a picture of a mark
-//! that does not fit the theme is worse than a shape that does.
+//! The kind is worked out from the name of the file; the glyph is one of the
+//! Codicons the editor carries (`crate::icons`), so a file of code has the
+//! mark a person knows from their editor, not a shape made up here.
 
 use std::path::Path;
 
@@ -89,63 +89,24 @@ pub fn color_of(kind: Kind) -> Color {
 
 /// Draws the mark of a kind.
 ///
-/// Every kind has a shape of its own as well as a colour: a block of colour
-/// for code, a dial for a setting, a disc for a piece of text, a frame for a
-/// picture and a wedge for a file the editor does not know.
+/// Every kind has a glyph of its own as well as a colour: a sheet with code
+/// marks in it for a file of code, a gear for a setting, a sheet of lines for
+/// a piece of text, a picture mark for a picture and a plain sheet for a file
+/// the editor does not know.
 pub fn draw(scene: &mut FrameScene, viewport: Rect, rect: Rect, kind: Kind) {
     let color = color_of(kind);
+    icons::draw(scene, viewport, rect, icon_of(kind), color);
+}
+
+/// The glyph of a kind of file.
+pub fn icon_of(kind: Kind) -> icons::Icon {
     match kind {
-        Kind::Code => {
-            scene.push_quad(rect, color, viewport);
-        }
-        Kind::Setting => {
-            icons::ring(
-                scene,
-                viewport,
-                rect,
-                rect.size.width / 2.0,
-                rect.size.width / 4.0,
-                color,
-            );
-        }
-        Kind::Text => {
-            icons::disc(
-                scene,
-                viewport,
-                rect,
-                rect.size.width / 2.0 - 0.5,
-                color,
-            );
-        }
-        Kind::Picture => {
-            icons::outline(scene, viewport, rect, 1.0, color);
-        }
-        Kind::Workspace => {
-            // A frame with a bar down the middle: a window that shows two
-            // things at once, which is what a workspace is.
-            icons::outline(scene, viewport, rect, 1.0, color);
-            scene.push_quad(
-                Rect::new(
-                    rect.origin.x + rect.size.width / 2.0 - 0.5,
-                    rect.origin.y,
-                    1.0,
-                    rect.size.height,
-                ),
-                color,
-                viewport,
-            );
-        }
-        Kind::Other => {
-            icons::triangle(
-                scene,
-                viewport,
-                rect.origin.x,
-                rect.origin.y,
-                rect.size.width,
-                true,
-                color,
-            );
-        }
+        Kind::Code => icons::Icon::FileCode,
+        Kind::Setting => icons::Icon::FileSetting,
+        Kind::Text => icons::Icon::FileText,
+        Kind::Picture => icons::Icon::FilePicture,
+        Kind::Workspace => icons::Icon::FileWorkspace,
+        Kind::Other => icons::Icon::File,
     }
 }
 
@@ -215,17 +176,22 @@ mod tests {
             Kind::Workspace,
             Kind::Other,
         ] {
-            let before = scene.quads.len();
+            let before = scene.glyph_runs.len();
             draw(&mut scene, viewport, rect, kind);
-            assert!(scene.quads.len() > before, "the mark is drawn");
+            assert_eq!(scene.glyph_runs.len(), before + 1, "the mark is drawn");
+            assert_eq!(
+                scene.glyph_runs[before].family,
+                codeweaver_render::TextFamily::Icon,
+                "the mark is a glyph of the icon font"
+            );
         }
     }
 
     #[test]
-    fn the_kinds_are_told_apart_by_their_shape_too() {
+    fn the_kinds_are_told_apart_by_their_glyph_too() {
         let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
         let rect = Rect::new(10.0, 10.0, SIZE, SIZE);
-        let mut shapes: Vec<String> = Vec::new();
+        let mut glyphs: Vec<String> = Vec::new();
         for kind in [
             Kind::Code,
             Kind::Setting,
@@ -236,18 +202,18 @@ mod tests {
         ] {
             let mut scene = FrameScene::default();
             draw(&mut scene, viewport, rect, kind);
-            let shape: Vec<String> = scene
-                .quads
+            let glyph: Vec<String> = scene
+                .glyph_runs
                 .iter()
-                .map(|quad| format!("{:?}", quad.bounds))
+                .map(|run| run.text.clone())
                 .collect();
-            shapes.push(shape.join(" "));
+            glyphs.push(glyph.join(" "));
         }
-        // No two kinds are drawn the same way, so that the shapes are told
+        // No two kinds are drawn the same way, so that the marks are told
         // apart even without the colours.
-        for (index, shape) in shapes.iter().enumerate() {
-            for other in shapes.iter().skip(index + 1) {
-                assert_ne!(shape, other, "the shapes differ");
+        for (index, glyph) in glyphs.iter().enumerate() {
+            for other in glyphs.iter().skip(index + 1) {
+                assert_ne!(glyph, other, "the glyphs differ");
             }
         }
     }

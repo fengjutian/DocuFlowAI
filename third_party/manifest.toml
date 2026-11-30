@@ -3,3 +3,14 @@ name = "regex"
 version = "1.13.1"
 license = "MIT OR Apache-2.0"
 source = "https://crates.io/crates/regex/1.13.1"
+
+[[asset]]
+name = "codicons"
+version = "0.0.46-24"
+license = "CC-BY-4.0 (icons); MIT (build code)"
+source = "https://github.com/microsoft/vscode-codicons"
+files = [
+  "editor/assets/codicons/codicon.ttf",
+  "editor/assets/codicons/LICENSE",
+  "editor/assets/codicons/LICENSE-CODE",
+]
