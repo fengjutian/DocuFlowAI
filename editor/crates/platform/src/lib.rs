@@ -21,6 +21,7 @@ mod gutter;
 mod icons;
 mod input;
 mod keybindings;
+mod launch;
 mod layout;
 mod lsp;
 mod minimap;
@@ -236,6 +237,8 @@ pub struct NativeApplication {
     /// The console is the expression box kept open: the transcript of the
     /// adapter, and a line to type into, the way a REPL works.
     console: Option<Console>,
+    /// The list that asks which configuration of `launch.json` to run.
+    launch_picker: Option<launch::Picker>,
     /// The frame of the stack that was clicked on last, and when.
     ///
     /// Two clicks in a row on the same frame are a double click: they mean
@@ -685,6 +688,7 @@ impl NativeApplication {
             breakpoint_condition: None,
             debug_expression: None,
             console: None,
+            launch_picker: None,
             last_frame_click: None,
             breakpoint_condition_line: None,
             tabs,
@@ -4899,6 +4903,7 @@ impl NativeApplication {
             || self.breakpoint_condition.is_some()
             || self.debug_expression.is_some()
             || self.console.is_some()
+            || self.launch_picker.is_some()
             || self.git_box.is_some()
             || self.add_folder_box.is_some()
             || self.remove_root_box.is_some()
@@ -5879,13 +5884,162 @@ impl NativeApplication {
     }
 
     /// Starts a debug session.
+    ///
+    /// Which program is started, with which arguments, and in which folder,
+    /// comes from `.vscode/launch.json` when the project has one: the first
+    /// configuration is the one F5 runs, and the others are picked by name
+    /// with `debug.pick`. A project without the file starts the file that is
+    /// open, the way it always did.
     fn start_debug_session(&mut self) {
         if self.debug.is_some() {
             self.status = Some("调试会话已经在跑了".to_owned());
             return;
         }
+        match self.the_launch_request() {
+            Ok((request, name, notes)) => self.begin_debugging(request, &name, notes),
+            Err(said) => self.status = Some(said),
+        }
+    }
+
+    /// Starts the adapter for one request.
+    ///
+    /// The request comes from a configuration of the project, or from the file
+    /// that is open when the project has none.
+    fn begin_debugging(
+        &mut self,
+        request: codeweaver_dap::protocol::LaunchRequest,
+        name: &str,
+        notes: Vec<String>,
+    ) {
         let Some(config) = self.debug_adapter.clone() else {
             self.status = Some("没有调试适配器（用 --dap <program> 点名）".to_owned());
+            return;
+        };
+        let mut warning = Vec::new();
+        if self.breakpoints.is_empty() {
+            warning.push("没有断点，程序不会停（按 F9 放一个）".to_owned());
+        }
+        warning.extend(notes);
+        match Debugger::start_with(&config, request) {
+            Ok(debugger) => {
+                self.debug = Some(debugger);
+                let mut said = format!("调试「{name}」起了，等适配器说准备好了");
+                for line in &warning {
+                    said.push_str(&format!("；{line}"));
+                }
+                self.status = Some(said);
+            }
+            Err(error) => {
+                self.status = Some(format!("调试会话起不来：{error}"));
+            }
+        }
+    }
+
+    /// What the adapter is to be told when the program starts.
+    ///
+    /// The configurations of the project are read from
+    /// `.vscode/launch.json`; the first one is used. A file that cannot be
+    /// read is **said out loud** rather than silently replaced by the file
+    /// that is open: a person who wrote a configuration wants to know that it
+    /// did not take.
+    fn the_launch_request(
+        &self,
+    ) -> Result<(codeweaver_dap::protocol::LaunchRequest, String, Vec<String>), String> {
+        let pane = &self.panes[front_tab(&self.groups)];
+        let Some(path) = pane
+            .document
+            .as_ref()
+            .map(|document| document.path().to_path_buf())
+        else {
+            return Err("这个文件不属于任何工程，没有可以调试的程序".to_owned());
+        };
+        let Some(root) = self.the_root_of_the_project() else {
+            return Err("找不到工程的根目录，读不到 launch.json".to_owned());
+        };
+        if let Some(loaded) = launch::load(&root) {
+            if let Some(configuration) = loaded.configurations.first() {
+                let request = configuration.request(&path, &root);
+                return Ok((request, configuration.name.clone(), loaded.errors.clone()));
+            }
+            if !loaded.errors.is_empty() {
+                return Err(loaded.errors.join("；"));
+            }
+            return Err(format!(
+                "{} 里没有可以启动的配置",
+                launch::path_in(&root).display()
+            ));
+        }
+        // No launch.json: the file that is open, started in its own folder.
+        let mut request = codeweaver_dap::protocol::LaunchRequest::new(debug::path_for_the_adapter(&path));
+        if let Some(folder) = path.parent() {
+            request.cwd = Some(debug::path_for_the_adapter(folder));
+        }
+        Ok((request, "当前文件".to_owned(), Vec::new()))
+    }
+
+    /// Asks which configuration of `launch.json` to run.
+    ///
+    /// The configurations are read from the project and shown as a list: the
+    /// person picks one with the arrow keys, and the panel says what the
+    /// program of each one is, so that two names that look alike are still
+    /// told apart.
+    fn open_launch_picker(&mut self) {
+        let Some(root) = self.the_root_of_the_project() else {
+            self.status = Some("还没有工程，读不到 launch.json".to_owned());
+            return;
+        };
+        let Some(loaded) = launch::load(&root) else {
+            self.status = Some(format!(
+                "{} 不在了：写一个再挑配置",
+                launch::path_in(&root).display()
+            ));
+            return;
+        };
+        if loaded.configurations.is_empty() {
+            self.status = Some(if loaded.errors.is_empty() {
+                format!("{} 里没有配置", launch::path_in(&root).display())
+            } else {
+                loaded.errors.join("；")
+            });
+            return;
+        }
+        self.take_the_keyboard_from_the_terminal();
+        self.status = Some(format!(
+            "↑↓ 挑配置（{}），Enter 开始调试，Esc 取消",
+            launch::names(&loaded.configurations)
+        ));
+        self.launch_picker = Some(launch::Picker::new(loaded.configurations));
+    }
+
+    /// Handles the keys of the list that asks which configuration to run.
+    fn handle_launch_key<T: AsRef<str>>(&mut self, key: &Key<T>) -> bool {
+        let Some(mut picker) = self.launch_picker.take() else {
+            return false;
+        };
+        match picker.handle_key(key) {
+            launch::Pick::None => {
+                self.launch_picker = Some(picker);
+            }
+            launch::Pick::Close => {
+                self.status = Some("没挑配置".to_owned());
+            }
+            launch::Pick::Start(_) => {
+                if let Some(configuration) = picker.selected().cloned() {
+                    self.start_the_configuration(configuration);
+                }
+            }
+        }
+        true
+    }
+
+    /// Starts one configuration of `launch.json`.
+    fn start_the_configuration(&mut self, configuration: launch::Configuration) {
+        let Some(root) = self.the_root_of_the_project() else {
+            self.status = Some("还没有工程，读不到 launch.json".to_owned());
+            return;
+        };
+        let Some(loaded) = launch::load(&root) else {
+            self.status = Some(format!("{} 不在了", launch::path_in(&root).display()));
             return;
         };
         let Some(path) = self.panes[front_tab(&self.groups)]
@@ -5896,22 +6050,9 @@ impl NativeApplication {
             self.status = Some("这个文件不属于任何工程，没有可以调试的程序".to_owned());
             return;
         };
-        let warning = if self.breakpoints.is_empty() {
-            Some("没有断点，程序不会停（按 F9 放一个）".to_owned())
-        } else {
-            None
-        };
-        match Debugger::start(&config, &path) {
-            Ok(debugger) => {
-                self.debug = Some(debugger);
-                self.status = Some(
-                    warning.unwrap_or_else(|| "调试会话起了，等适配器说准备好了".to_owned()),
-                );
-            }
-            Err(error) => {
-                self.status = Some(format!("调试会话起不来：{error}"));
-            }
-        }
+        let request = configuration.request(&path, &root);
+        let name = configuration.name.clone();
+        self.begin_debugging(request, &name, loaded.errors);
     }
 
     /// Ends the debug session.
@@ -6313,6 +6454,7 @@ impl NativeApplication {
             "debug.stop" => self.stop_debug_session(),
             "debug.evaluate" => self.ask_for_an_expression(),
             "debug.console" => self.open_console(),
+            "debug.pick" => self.open_launch_picker(),
             "agent.startTurn" => self.start_agent_turn(),
             other => {
                 self.status = Some(format!("命令 {other} 还不知道怎么跑"));
@@ -7222,6 +7364,12 @@ impl ApplicationHandler for NativeApplication {
                     window.request_redraw();
                     return;
                 }
+                // The box that asks which configuration to run takes every
+                // key while it is open.
+                if self.handle_launch_key(&event.logical_key.as_ref()) {
+                    window.request_redraw();
+                    return;
+                }
                 // Ctrl+Shift+G opens the panel of the changes. While the
                 // panel is open it takes every key.
                 if self.handle_git_key(&event.logical_key.as_ref(), event.text.as_deref()) {
@@ -7571,6 +7719,7 @@ impl ApplicationHandler for NativeApplication {
                             .as_ref()
                             .map(|debug| debug.output.as_slice())
                             .unwrap_or(&[]),
+                        launch: self.launch_picker.as_ref(),
                         conflicts: conflict,
                     },
                 );
@@ -7752,6 +7901,8 @@ struct Chrome<'a> {
     console: Option<&'a Console>,
     /// What the adapter has said, for the console.
     console_output: &'a [String],
+    /// The box that asks which configuration to run, when it is open.
+    launch: Option<&'a launch::Picker>,
     /// The conflicts between the buffer and a proposed change.
     conflicts: Option<ConflictView>,
 }
@@ -8007,6 +8158,15 @@ fn build_scene(
     if let Some(palette) = chrome.palette {
         let mut ui_measurer = RendererMeasurer::new(renderer, TextFamily::SansSerif);
         command_palette::draw(&mut scene, viewport, palette, &mut ui_measurer);
+        return scene;
+    }
+
+    // The list of the debug configurations covers the window, the way the
+    // commands do: the person is picking one of a handful, and the text
+    // behind the list is not what they are reading.
+    if let Some(picker) = chrome.launch {
+        let mut ui_measurer = RendererMeasurer::new(renderer, TextFamily::SansSerif);
+        launch::draw(&mut scene, viewport, size, picker, &mut ui_measurer);
         return scene;
     }
 
@@ -13433,5 +13593,127 @@ mod tests {
         app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         assert!(!app.run_the_command_of_the_key(&character("f")));
         assert!(app.search.is_none(), "the search panel stays closed");
+    }
+
+    /// A project with one file and, when asked for, a launch.json.
+    fn a_project_with_launch(name: &str, launch: Option<&str>) -> (PathBuf, PathBuf) {
+        let directory = scratch_dir(name);
+        let file = directory.join("main.txt");
+        fs::write(&file, "print(\"hello\")\n").expect("the file is written");
+        if let Some(launch) = launch {
+            let folder = directory.join(".vscode");
+            fs::create_dir_all(&folder).expect("the folder is made");
+            fs::write(folder.join("launch.json"), launch).expect("launch.json is written");
+        }
+        (directory, file)
+    }
+
+    #[test]
+    fn the_configuration_of_the_project_says_how_the_program_starts() {
+        let (directory, file) = a_project_with_launch(
+            "launch-config",
+            Some(
+                r#"{ "version": "0.2.0", "configurations": [
+                    { "name": "跑测试", "program": "${file}", "args": ["--fast"],
+                      "cwd": "${workspaceFolder}", "justMyCode": false }
+                ] }"#,
+            ),
+        );
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let (request, name, notes) = app.the_launch_request().expect("the request is made");
+        assert_eq!(name, "跑测试");
+        assert!(notes.is_empty(), "got {notes:?}");
+        assert_eq!(request.program, file.to_string_lossy());
+        assert_eq!(request.args, vec!["--fast".to_owned()]);
+        assert_eq!(
+            request.cwd.as_deref(),
+            Some(directory.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            request.extra.get("justMyCode"),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn a_project_without_a_file_runs_the_one_that_is_open() {
+        let (directory, file) = a_project_with_launch("launch-none", None);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let (request, name, _) = app.the_launch_request().expect("the request is made");
+        assert_eq!(name, "当前文件");
+        assert_eq!(request.program, debug::path_for_the_adapter(&file));
+        assert_eq!(
+            request.cwd.as_deref(),
+            Some(debug::path_for_the_adapter(&directory).as_str())
+        );
+        assert!(request.args.is_empty());
+    }
+
+    #[test]
+    fn a_launch_file_that_cannot_be_read_is_said_out_loud() {
+        let (_, file) = a_project_with_launch("launch-broken", Some("{ not json"));
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let said = app
+            .the_launch_request()
+            .expect_err("a broken file is not a request");
+        assert!(said.contains("读不出来"), "got {said}");
+    }
+
+    #[test]
+    fn the_picker_lists_the_configurations_and_starts_the_one_that_is_picked() {
+        let (_, file) = a_project_with_launch(
+            "launch-pick",
+            Some(
+                r#"{ "configurations": [
+                    { "name": "one", "program": "${file}" },
+                    { "name": "two", "program": "${file}", "args": ["--two"] }
+                ] }"#,
+            ),
+        );
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        assert!(app.run_named_command("debug.pick"));
+        let picker = app.launch_picker.as_ref().expect("the picker is open");
+        assert_eq!(picker.configurations().len(), 2);
+        assert_eq!(
+            picker.selected().map(|configuration| configuration.name.as_str()),
+            Some("one"),
+            "the first configuration is picked"
+        );
+
+        // The arrows move the pick, and Enter starts the one that is picked;
+        // without an adapter the editor says so, which is where it ends.
+        assert!(app.handle_launch_key(&named(NamedKey::ArrowDown)));
+        let picker = app.launch_picker.as_ref().expect("the picker is still open");
+        assert_eq!(
+            picker.selected().map(|configuration| configuration.name.as_str()),
+            Some("two")
+        );
+        assert!(app.handle_launch_key(&named(NamedKey::Enter)));
+        assert!(app.launch_picker.is_none(), "the picker is closed");
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.contains("没有调试适配器"), "got {said}");
+    }
+
+    #[test]
+    fn the_picker_can_be_closed_without_starting_anything() {
+        let (_, file) = a_project_with_launch(
+            "launch-pick-close",
+            Some(r#"{ "configurations": [{ "name": "one", "program": "${file}" }] }"#),
+        );
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        assert!(app.run_named_command("debug.pick"));
+        assert!(app.handle_launch_key(&named(NamedKey::Escape)));
+        assert!(app.launch_picker.is_none(), "the picker is closed");
+        assert!(app.debug.is_none(), "nothing was started");
     }
 }

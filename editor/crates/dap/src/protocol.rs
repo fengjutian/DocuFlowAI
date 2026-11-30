@@ -410,4 +410,13 @@ mod tests {
         // The fields of the editor are still there.
         assert_eq!(arguments["program"], "main.py");
     }
+
+    #[test]
+    fn a_launch_says_the_arguments_of_the_program() {
+        let mut request = LaunchRequest::new("main.py");
+        request.args = vec!["--fast".to_owned(), "in.txt".to_owned()];
+        let arguments = request.to_arguments();
+        assert_eq!(arguments["args"], json!(["--fast", "in.txt"]));
+        assert_eq!(arguments["program"], "main.py", "the program is unchanged");
+    }
 }

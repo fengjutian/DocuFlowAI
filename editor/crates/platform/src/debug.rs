@@ -369,11 +369,6 @@ impl Debugger {
     /// breakpoints go once the adapter has said that it is ready for them.
     /// That is the order of VS Code, and the one debugpy wants.
     pub fn start(config: &AdapterConfig, program: &Path) -> Result<Self, DapError> {
-        let client = Client::start(config)?;
-        // The hello is the first step of the handshake: the order of the
-        // steps is the business of the handshake, not of the session.
-        let handshake = Handshake::new();
-        client.send_step(&handshake.first())?;
         let launch = LaunchRequest::new(path_for_the_adapter(program));
         // The program is started in the folder it is in: a program that
         // looks for its own files finds them there.
@@ -381,6 +376,21 @@ impl Debugger {
             Some(folder) => launch.in_folder(path_for_the_adapter(folder)),
             None => launch,
         };
+        Self::start_with(config, launch)
+    }
+
+    /// Starts the adapter with a request that is already written.
+    ///
+    /// The request comes from the configurations of the project when there
+    /// are any: it says what the program is, the arguments it is started
+    /// with, and the folder it is started in.
+    pub fn start_with(config: &AdapterConfig, launch: LaunchRequest) -> Result<Self, DapError> {
+        let client = Client::start(config)?;
+        // The hello is the first step of the handshake: the order of the
+        // steps is the business of the handshake, not of the session.
+        let handshake = Handshake::new();
+        client.send_step(&handshake.first())?;
+        let program = launch.program.clone();
         Ok(Debugger {
             client,
             handshake: Handshake::new(),
@@ -394,7 +404,7 @@ impl Debugger {
             frames: Vec::new(),
             selected_frame: 0,
             evaluating: Vec::new(),
-            program: path_for_the_adapter(program),
+            program,
         })
     }
 
