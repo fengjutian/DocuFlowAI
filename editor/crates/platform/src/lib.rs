@@ -1511,22 +1511,31 @@ impl NativeApplication {
         let bytes = pane.editor.buffer().len().0;
         let lines = pane.editor.buffer().line_count();
 
+        // The bracket next to the caret is the only thing about the caret
+        // that the highlighter is asked about. A caret in the middle of a
+        // word has nothing to do with brackets, and asking about it would
+        // copy the whole document for nothing.
+        let caret = pane.editor.caret().0;
+        let wanted = wanted_caret(pane.editor.buffer(), caret);
+
         // A file that is too big is not parsed at all. The decision is made
         // here, on the thread that draws the picture, so the text of a huge
         // file is never copied for a parse that will not happen: the cost of
         // typing in a big file does not grow with the file.
         if !pane.policy.allows(bytes, lines) {
-            pane.asked = Some((version, visible));
-            let changed = !pane.degraded || !pane.highlights.is_empty();
+            pane.asked = Some((version, visible, wanted));
+            let changed = !pane.degraded || !pane.highlights.is_empty() || pane.matching.is_some();
             pane.degraded = true;
             pane.highlights.clear();
+            pane.matching = None;
             return changed;
         }
 
-        if pane.asked.as_ref() != Some(&(version, visible.clone())) {
+        if pane.asked.as_ref() != Some(&(version, visible.clone(), wanted)) {
             let text = pane.editor.text();
-            pane.syntax.request(version, text, visible.clone(), lines);
-            pane.asked = Some((version, visible));
+            pane.syntax
+                .request(version, text, visible.clone(), lines, caret);
+            pane.asked = Some((version, visible, wanted));
         }
         let Some(outcome) = pane.syntax.poll() else {
             return false;
@@ -1535,9 +1544,12 @@ impl NativeApplication {
             // The text changed while the highlighter was working.
             return false;
         }
-        let changed = outcome.highlights != pane.highlights || outcome.degraded != pane.degraded;
+        let changed = outcome.highlights != pane.highlights
+            || outcome.degraded != pane.degraded
+            || outcome.matching != pane.matching;
         pane.highlights = outcome.highlights;
         pane.degraded = outcome.degraded;
+        pane.matching = outcome.matching;
         changed
     }
 
@@ -7968,6 +7980,30 @@ fn is_enter<T: AsRef<str>>(key: &Key<T>) -> bool {
     }
 }
 
+/// Whether the byte is one of the brackets that are matched with each other.
+fn is_bracket(byte: u8) -> bool {
+    matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}')
+}
+
+/// The caret, when it is next to a bracket.
+///
+/// The highlighter is only asked about the bracket next to the caret. A caret
+/// in the middle of a word has nothing to do with brackets, and a question
+/// about it would copy the whole document for nothing.
+fn wanted_caret(buffer: &codeweaver_text::Buffer, caret: usize) -> Option<usize> {
+    let before = if caret > 0 {
+        buffer.slice_from(caret - 1).first().copied()
+    } else {
+        None
+    };
+    let after = buffer.slice_from(caret).first().copied();
+    if before.is_some_and(is_bracket) || after.is_some_and(is_bracket) {
+        Some(caret)
+    } else {
+        None
+    }
+}
+
 /// Draws the chrome of one column: its strip of tabs and the row that says
 /// where the file is.
 ///
@@ -8014,6 +8050,7 @@ fn push_the_text_of_a_column(
         view,
         highlights,
         marks,
+        matching,
         ..
     } = pane;
 
@@ -8072,6 +8109,7 @@ fn push_the_text_of_a_column(
             find: overlay,
             highlights: highlights.as_slice(),
             marks: marks.as_slice(),
+            bracket: matching.as_ref().cloned(),
         },
         measurer,
     );
@@ -11525,6 +11563,49 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             "// edited\nfn main() {}\n",
             "a file without colours is still a file"
+        );
+    }
+
+    #[test]
+    fn the_bracket_next_to_the_caret_is_found() {
+        let directory = scratch_dir("bracket");
+        let file = directory.join("file.rs");
+        fs::write(&file, "fn main() {\n    foo(1);\n}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+        app_with_layout(&mut app);
+        // The caret goes right after the "(" of the call.
+        let text = app.editor().text();
+        let caret = TextOffset(text.find("foo(").unwrap() + 4);
+        app.editor_mut().set_carets(&[caret]);
+
+        assert!(wait_for_syntax(&mut app), "the highlighter answers");
+        let pane = &app.panes[front_tab(&app.groups)];
+        let matching = pane.matching.clone().expect("the bracket is found");
+        assert_eq!(
+            &text[matching], ")",
+            "the bracket that goes with the one next to the caret is found"
+        );
+    }
+
+    #[test]
+    fn a_caret_that_is_not_next_to_a_bracket_finds_none() {
+        let directory = scratch_dir("no-bracket");
+        let file = directory.join("file.rs");
+        fs::write(&file, "fn main() {\n    foo(1);\n}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+        app_with_layout(&mut app);
+        // The caret goes in the middle of the word "foo".
+        let text = app.editor().text();
+        let caret = TextOffset(text.find("foo(").unwrap() + 1);
+        app.editor_mut().set_carets(&[caret]);
+
+        assert!(wait_for_syntax(&mut app), "the highlighter answers");
+        let pane = &app.panes[front_tab(&app.groups)];
+        assert!(
+            pane.matching.is_none(),
+            "a caret that is not next to a bracket has no bracket"
         );
     }
 

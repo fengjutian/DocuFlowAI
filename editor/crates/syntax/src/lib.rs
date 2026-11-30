@@ -13,6 +13,7 @@
 //!   highlighted. Only the range that is asked for is looked at, so the cost
 //!   follows the size of the screen and not the size of the document.
 
+pub mod brackets;
 pub mod highlight;
 pub mod language;
 pub mod policy;

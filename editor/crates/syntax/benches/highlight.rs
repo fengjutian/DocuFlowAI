@@ -298,7 +298,7 @@ fn bench_background(lines: usize) -> Measurement {
         // measured on its own: this case is about the other thread.
         let copy = text.clone();
         let start = Instant::now();
-        worker.request(round + 1, copy, 0..visible, lines);
+        worker.request(round + 1, copy, 0..visible, lines, 0);
         let outcome = wait_for(&mut worker);
         measurement.record(start.elapsed());
         std::hint::black_box(outcome.map(|outcome| outcome.degraded));

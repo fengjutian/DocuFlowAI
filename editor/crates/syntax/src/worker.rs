@@ -40,6 +40,8 @@ enum Job {
         text: String,
         range: Range<usize>,
         lines: usize,
+        /// Where the caret is, so that the bracket next to it can be found.
+        caret: usize,
         generation: u64,
     },
 }
@@ -57,6 +59,11 @@ pub struct Outcome {
     pub highlights: Vec<Highlight>,
     /// The document was too big to be highlighted.
     pub degraded: bool,
+    /// The bracket that goes with the one next to the caret.
+    ///
+    /// There is none when the caret is not next to a bracket, and none when
+    /// the document has no grammar to be read with.
+    pub matching: Option<Range<usize>>,
 }
 
 /// Runs the highlighter on a thread of its own.
@@ -117,12 +124,16 @@ impl SyntaxWorker {
     ///
     /// The text is a copy of the document: the buffer stays on the thread that
     /// draws the picture, and the highlighter gets what it needs to parse.
+    ///
+    /// The caret is where the person is typing. The highlighter uses it to
+    /// find the bracket that goes with the one next to it.
     pub fn request(
         &mut self,
         version: BufferVersion,
         text: String,
         range: Range<usize>,
         lines: usize,
+        caret: usize,
     ) {
         self.generation += 1;
         let _ = self.requests.send(Job::Highlight {
@@ -130,6 +141,7 @@ impl SyntaxWorker {
             text,
             range,
             lines,
+            caret,
             generation: self.generation,
         });
     }
@@ -192,6 +204,7 @@ fn run(requests: Receiver<Job>, results: std::sync::mpsc::Sender<Outcome>, langu
                     text,
                     range,
                     lines,
+                    caret,
                     generation,
                 } => {
                     if Some(index) != newest {
@@ -206,12 +219,22 @@ fn run(requests: Receiver<Job>, results: std::sync::mpsc::Sender<Outcome>, langu
                     } else {
                         syntax.highlights_of_text(&text, range.clone()).to_vec()
                     };
+                    // The bracket next to the caret is found in the tree that
+                    // was just parsed. The tree is kept when the text did not
+                    // change, so a caret that moved is answered without
+                    // parsing again.
+                    let matching = if degraded {
+                        None
+                    } else {
+                        syntax.matching_bracket(&text, caret)
+                    };
                     outcome = Some(Outcome {
                         version,
                         range,
                         generation,
                         highlights,
                         degraded,
+                        matching,
                     });
                 }
             }
@@ -250,7 +273,7 @@ mod tests {
     fn the_worker_answers_with_the_highlights_of_the_text() {
         let mut worker = SyntaxWorker::new(Some(Language::Rust));
         let text = "fn main() {}\n".to_owned();
-        worker.request(1, text.clone(), 0..text.len(), 1);
+        worker.request(1, text.clone(), 0..text.len(), 1, 0);
 
         let outcome = wait_for(&mut worker);
         assert_eq!(outcome.version, 1);
@@ -273,7 +296,7 @@ mod tests {
             max_lines: 10,
         });
         let text = "fn main() {}\n".to_owned();
-        worker.request(1, text.clone(), 0..text.len(), 1);
+        worker.request(1, text.clone(), 0..text.len(), 1, 0);
 
         let outcome = wait_for(&mut worker);
         assert!(outcome.degraded, "a big document has to be reported as degraded");
@@ -285,7 +308,7 @@ mod tests {
         let mut worker = SyntaxWorker::new(Some(Language::Rust));
         for version in 1..=4u64 {
             let text = format!("fn main() {{}}\n// {version}\n");
-            worker.request(version, text.clone(), 0..text.len(), 2);
+            worker.request(version, text.clone(), 0..text.len(), 2, 0);
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -304,8 +327,33 @@ mod tests {
     fn a_worker_that_is_dropped_does_not_keep_the_thread_alive() {
         let mut worker = SyntaxWorker::new(Some(Language::Rust));
         let text = "fn main() {}\n".to_owned();
-        worker.request(1, text.clone(), 0..text.len(), 1);
+        worker.request(1, text.clone(), 0..text.len(), 1, 0);
         drop(worker);
         // Nothing is listening any more; the thread ends on its own.
+    }
+
+    #[test]
+    fn the_worker_finds_the_bracket_next_to_the_caret() {
+        let mut worker = SyntaxWorker::new(Some(Language::Rust));
+        let text = "fn main() {\n    foo(1);\n}\n".to_owned();
+        let caret = text.find("foo(").unwrap() + 4;
+        worker.request(1, text.clone(), 0..text.len(), 4, caret);
+
+        let outcome = wait_for(&mut worker);
+        let matching = outcome.matching.expect("a bracket is found");
+        assert_eq!(&text[matching], ")");
+    }
+
+    #[test]
+    fn the_worker_finds_no_bracket_when_the_caret_is_elsewhere() {
+        let mut worker = SyntaxWorker::new(Some(Language::Rust));
+        let text = "fn main() {\n    foo(1);\n}\n".to_owned();
+        worker.request(1, text.clone(), 0..text.len(), 4, 3);
+
+        let outcome = wait_for(&mut worker);
+        assert!(
+            outcome.matching.is_none(),
+            "a caret that is not next to a bracket has no bracket"
+        );
     }
 }

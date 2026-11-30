@@ -65,7 +65,17 @@ pub struct EditorPane {
     ///
     /// The highlighter is asked again when the text or the visible part
     /// changed; a scroll is a new range, a keystroke is a new version.
-    pub asked: Option<(BufferVersion, Range<usize>)>,
+    ///
+    /// The third part of the key is the caret, and only when it is next to a
+    /// bracket: a caret in the middle of a word has nothing to do with
+    /// brackets, and asking about it would copy the whole document for
+    /// nothing.
+    pub asked: Option<(BufferVersion, Range<usize>, Option<usize>)>,
+    /// The bracket that goes with the one next to the caret.
+    ///
+    /// It is found on the highlighter's own thread, because the answer is a
+    /// fact about the syntax tree.
+    pub matching: Option<Range<usize>>,
     /// The pieces of the path of this file.
     ///
     /// The path belongs to the file and not to the window: two columns show
@@ -96,6 +106,7 @@ impl EditorPane {
             document_uri: None,
             server_version: None,
             asked: None,
+            matching: None,
             crumbs: Vec::new(),
             column: None,
         }
@@ -122,6 +133,7 @@ impl EditorPane {
             document_uri,
             server_version: None,
             asked: None,
+            matching: None,
             crumbs: Vec::new(),
             column: None,
         }

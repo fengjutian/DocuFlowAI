@@ -31,6 +31,8 @@ const CARET_COLOR: Color = Color::rgb(0.30, 0.58, 0.96);
 const MATCH_COLOR: Color = Color::rgb(0.34, 0.29, 0.10);
 /// The color of the match that the find bar is on.
 const CURRENT_MATCH_COLOR: Color = Color::rgb(0.58, 0.46, 0.11);
+/// The color of the bracket that goes with the one next to the caret.
+const BRACKET_COLOR: Color = Color::rgb(0.10, 0.45, 0.42);
 
 /// The color that a kind of text is drawn in.
 ///
@@ -116,6 +118,8 @@ pub struct BodyOverlay<'a> {
     pub highlights: &'a [Highlight],
     /// The things the language server found wrong.
     pub marks: &'a [Mark],
+    /// The bracket that goes with the one next to the caret.
+    pub bracket: Option<Range<usize>>,
 }
 
 /// The presentation state of the editor body.
@@ -490,6 +494,24 @@ impl EditorView {
             }
         }
 
+        // The bracket that goes with the one next to the caret is drawn over
+        // the selection: the person is looking for it, and the selection of
+        // the text would hide it.
+        if let Some(bracket) = overlay.bracket {
+            for rect in selection_rects(&self.layout, bracket.start..bracket.end) {
+                scene.push_quad(
+                    Rect::new(
+                        body.origin.x + rect.x,
+                        body.origin.y + rect.y,
+                        rect.width,
+                        rect.height,
+                    ),
+                    BRACKET_COLOR,
+                    clip,
+                );
+            }
+        }
+
         // The things the server found wrong are drawn under the text, so the
         // text stays readable.
         for mark in overlay.marks {
@@ -811,6 +833,7 @@ mod tests {
             },
             highlights,
             marks: &[],
+            bracket: None,
         }
     }
 
@@ -922,6 +945,51 @@ mod tests {
         assert_eq!(
             scene.glyph_runs[0].text, "fn",
             "the keyword should be the first thing on the line"
+        );
+    }
+
+    #[test]
+    fn the_bracket_next_to_the_caret_is_drawn_on_the_body() {
+        let text = "fn main() {\n    foo(1);\n}\n";
+        let (view, editor) = view_of(text);
+        let closing = text.find("foo(1)").unwrap() + 5;
+
+        let mut scene = FrameScene::default();
+        let mut measurer = MonospaceMeasurer::new(10.0);
+        let mut overlay = no_overlay(&[]);
+        overlay.bracket = Some(closing..closing + 1);
+        view.draw(
+            &mut scene,
+            &editor,
+            "",
+            Rect::new(0.0, 0.0, 1000.0, 200.0),
+            overlay,
+            &mut measurer,
+        );
+
+        assert!(
+            scene.quads.iter().any(|quad| quad.color == BRACKET_COLOR),
+            "the bracket that goes with the one next to the caret is drawn"
+        );
+    }
+
+    #[test]
+    fn no_bracket_is_drawn_when_there_is_none() {
+        let (view, editor) = view_of("fn main() {}\n");
+        let mut scene = FrameScene::default();
+        let mut measurer = MonospaceMeasurer::new(10.0);
+        view.draw(
+            &mut scene,
+            &editor,
+            "",
+            Rect::new(0.0, 0.0, 1000.0, 200.0),
+            no_overlay(&[]),
+            &mut measurer,
+        );
+
+        assert!(
+            !scene.quads.iter().any(|quad| quad.color == BRACKET_COLOR),
+            "no bracket is drawn when there is none"
         );
     }
 
