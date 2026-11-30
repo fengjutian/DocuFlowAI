@@ -554,7 +554,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 | git 模块单元检查（工作区之外跑） | `powershell -NoProfile -ExecutionPolicy Bypass -File editor\tools\git-unit-check.ps1` | **31 项全过，0 失败**（与上一轮同：这一轮没有动 git） |
 | 运行时测试 | `cd codeweaver-hermes-lab; npm test` | **689 项，688 过 / 1 跳过 / 0 失败**，exit 0 |
 | 控制台构建 | `cd codeweaver-workspace; npm run build` | **成功**（`tsc && vite build`，built in 9.54s） |
-| 窗口级验收 | `editor\tools\workspace-roots-check.ps1`（本轮新写，6 项） | **未跑**：脚本会抢桌面。本轮只做了静态解析校验：**0 解析错误、无 BOM、无非 ASCII 字节** |
+| 窗口级验收 | `editor\tools\workspace-roots-check.ps1`（本轮新写，7 项） | **未跑**：脚本会抢桌面。本轮只做了静态解析校验：**0 解析错误、无 BOM、无非 ASCII 字节** |
 
 这一轮记下来的三件事，是为了下一个人别再踩：
 
@@ -572,7 +572,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 
 ### 6.4 待跑的验收
 
-- V0.8.0、V0.7.0 与 V0.6.0 留下来的窗口级脚本都还没跑；本期补四个（`workspace-check.ps1` 7 项、`search-roots-check.ps1` 4 项、`git-branch-check.ps1` 13 项、`workspace-roots-check.ps1` 6 项），随统一回归一起跑。
+- V0.8.0、V0.7.0 与 V0.6.0 留下来的窗口级脚本都还没跑；本期补四个（`workspace-check.ps1` 7 项、`search-roots-check.ps1` 4 项、`git-branch-check.ps1` 13 项、`workspace-roots-check.ps1` 7 项），随统一回归一起跑。
 - **`workspace-check.ps1` 起两个编辑器**：一个用普通文件打开（标题是「资源管理器」、状态栏没有工作区），一个用工作区文件打开（标题是工作区名、状态栏有「· 工作区 proj」）。两者的**标题那一块**和**状态栏右边那一块**比一比，像素不一样就说明它变了。这么比是因为**没法读屏幕上的字**——只能比像素。
 - 行的位置是**算出来的**：侧边栏从 48 开始，段标题 28 高，一行 22 高，一级缩进 14，记号占 15。所以第一个根在第 0 行（y=28）、它的文件在第 1 行（y=50）、第二个根在第 2 行（y=72）、它的文件在第 3 行（y=94）。点第一个根之后行会往上挪一格，所以「第二个根下面那个文件」的位置会空出来——这就是「点一下能收起」的证据。
 - **`search-roots-check.ps1` 量的是「地方的列」**：搜索面板的框在 (16,16)，「找到几处」那行在 y=66，地方那一列从 y=90 开始，一行 22 高。地方的字色是 `rgb(0.62,0.70,0.86)`——**文字不用 sRGB 换算**（`To-Bytes`，不是 `To-Pixel`）。两个根各有一处时，第一行和第二行**都**该有字；只搜一个根时第二行是空的。
