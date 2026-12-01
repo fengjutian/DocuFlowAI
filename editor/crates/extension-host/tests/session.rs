@@ -195,6 +195,53 @@ fn an_extension_that_cannot_be_loaded_says_why_the_command_did_not_run() {
 }
 
 #[test]
+fn a_question_of_the_host_is_handed_over_and_answered() {
+    let mut session = a_session(&["--ask-editor".to_owned()], &[]);
+    let extension = LoadedExtension::new("one", "C:/ext/one", "./main.js");
+    session
+        .run_command("one.go", &extension)
+        .expect("the command is asked for");
+
+    // The host asks the editor something: the question comes with the
+    // number it will be answered with.
+    let events = wait_for(&mut session, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, HostEvent::Asked { .. }))
+    });
+    let asked = events
+        .iter()
+        .find_map(|event| match event {
+            HostEvent::Asked { id, method, .. } => Some((*id, method.clone())),
+            _ => None,
+        })
+        .expect("the host asked something");
+    assert_eq!(asked.1, "workspace/workspaceFolders");
+
+    // The editor answers, and the answer finds its own question.
+    session
+        .answer(asked.0, serde_json::json!({ "folders": ["C:/work"] }))
+        .expect("the answer is written");
+
+    let events = wait_for(&mut session, |events| {
+        answered(events, &Subject::Command("one.go".to_owned())).is_some()
+    });
+    let run = answered(&events, &Subject::Command("one.go".to_owned())).expect("it ran");
+    match run {
+        HostEvent::Answer { error, result, .. } => {
+            assert!(error.is_none(), "got {error:?}");
+            let result = result.expect("the host said what the command did");
+            assert!(
+                result.to_string().contains("C:/work"),
+                "the answer of the editor was in what the command returned: {result}"
+            );
+        }
+        other => panic!("expected an answer, got {other:?}"),
+    }
+    session.shutdown();
+}
+
+#[test]
 fn a_host_that_is_gone_is_seen() {
     let mut session = a_session(&["--die".to_owned()], &[]);
     let events = wait_for(&mut session, |events| {

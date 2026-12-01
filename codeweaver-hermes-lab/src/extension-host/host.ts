@@ -50,6 +50,14 @@ export interface HostNotification {
   params: Record<string, unknown>;
 }
 
+/** A question of the host, in the other direction: the host asks the editor. */
+export interface HostQuestion {
+  jsonrpc: "2.0";
+  id: number;
+  method: string;
+  params: Record<string, unknown>;
+}
+
 /** What the host says about one request. */
 export interface HostOutcome {
   reply: HostReply;
@@ -58,6 +66,14 @@ export interface HostOutcome {
 
 /** The function that runs a command of an extension. */
 export type CommandHandler = (args: unknown) => unknown;
+
+/** The file the editor has open, or the one on the disk. */
+export interface ExtensionFile {
+  /** Where the file is. */
+  path: string;
+  /** What is in it. */
+  text: string;
+}
 
 /** What an extension is given when it is loaded. */
 export interface ExtensionContext {
@@ -71,6 +87,28 @@ export interface ExtensionContext {
   log(message: string): void;
   /** Says something to the person who is using the editor. */
   showInformationMessage(message: string): void;
+  /** The roots of the workspace the editor has open. */
+  workspaceFolders(): Promise<string[]>;
+  /** The text of a file of the workspace. */
+  readFile(path: string): Promise<ExtensionFile>;
+  /** The file that is open in the editor now, when there is one. */
+  activeFile(): Promise<ExtensionFile | null>;
+  /**
+   * Replaces the selection of the file that is open with `text`.
+   *
+   * The change is one transaction: the person undoes the whole of it with
+   * one undo.
+   */
+  replaceSelection(text: string): Promise<void>;
+  /** Moves the caret to the line and the column, both counted from one. */
+  setSelection(line: number, column: number): Promise<void>;
+  /**
+   * Writes a file on the disk.
+   *
+   * A file that is open in the editor cannot be written this way: the text
+   * on the screen and the text on the disk would not be the same text.
+   */
+  writeFile(path: string, text: string): Promise<void>;
 }
 
 /** The program of an extension, in either of the two shapes it may have. */
@@ -98,6 +136,12 @@ export class ExtensionHost {
   private readonly handlers = new Map<string, CommandHandler>();
   private readonly loaded = new Set<string>();
   private readonly pending: HostNotification[] = [];
+  private readonly outgoing: HostQuestion[] = [];
+  private readonly questions = new Map<
+    number,
+    { resolve: (value: unknown) => void; reject: (reason: unknown) => void }
+  >();
+  private nextQuestion = 1;
 
   /** The commands the loaded extensions have added. */
   commands(): string[] {
@@ -121,6 +165,44 @@ export class ExtensionHost {
   /** The notifications that were made since the last time. */
   takeNotifications(): HostNotification[] {
     return this.pending.splice(0, this.pending.length);
+  }
+
+  /**
+   * Asks the editor something, and waits for the answer.
+   *
+   * The question is not sent right away: it is put aside, and the program
+   * writes it when it gets to it. The answer carries the number of the
+   * question, so that it finds its own question — the host may have more
+   * than one question waiting at the same time.
+   */
+  ask(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    const id = this.nextQuestion;
+    this.nextQuestion += 1;
+    return new Promise((resolve, reject) => {
+      this.questions.set(id, { resolve, reject });
+      this.outgoing.push({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  /** The questions that are to be sent to the editor. */
+  takeOutgoing(): HostQuestion[] {
+    return this.outgoing.splice(0, this.outgoing.length);
+  }
+
+  /** The answer of the editor to a question. */
+  resolve(id: number, result: unknown): void {
+    const waiting = this.questions.get(id);
+    if (waiting === undefined) return;
+    this.questions.delete(id);
+    waiting.resolve(result);
+  }
+
+  /** The answer of the editor that says the question could not be answered. */
+  refuse(id: number, message: string): void {
+    const waiting = this.questions.get(id);
+    if (waiting === undefined) return;
+    this.questions.delete(id);
+    waiting.reject(new Error(message));
   }
 
   /** Answers one request of the editor. */
@@ -196,6 +278,27 @@ export class ExtensionHost {
           method: "showMessage",
           params: { level: "info", message }
         });
+      },
+      workspaceFolders: async (): Promise<string[]> => {
+        const answer = (await this.ask("workspace/workspaceFolders")) as {
+          folders?: string[];
+        };
+        return answer.folders ?? [];
+      },
+      readFile: async (path: string): Promise<ExtensionFile> => {
+        return (await this.ask("workspace/readFile", { path })) as ExtensionFile;
+      },
+      activeFile: async (): Promise<ExtensionFile | null> => {
+        return (await this.ask("editor/activeFile")) as ExtensionFile | null;
+      },
+      replaceSelection: async (text: string): Promise<void> => {
+        await this.ask("editor/replaceSelection", { text });
+      },
+      setSelection: async (line: number, column: number): Promise<void> => {
+        await this.ask("editor/setSelection", { line, column });
+      },
+      writeFile: async (path: string, text: string): Promise<void> => {
+        await this.ask("workspace/writeFile", { path, text });
       }
     };
     try {

@@ -29,6 +29,18 @@ pub const INITIALIZE: &str = "initialize";
 pub const ACTIVATE: &str = "activate";
 /// The method that runs a command of an extension.
 pub const EXECUTE_COMMAND: &str = "executeCommand";
+/// The method the host uses to ask the editor for the roots of the workspace.
+pub const WORKSPACE_FOLDERS: &str = "workspace/workspaceFolders";
+/// The method the host uses to ask the editor to read a file.
+pub const READ_FILE: &str = "workspace/readFile";
+/// The method the host uses to ask the editor which file is open now.
+pub const ACTIVE_FILE: &str = "editor/activeFile";
+/// The method the host uses to make the editor replace the selection.
+pub const REPLACE_SELECTION: &str = "editor/replaceSelection";
+/// The method the host uses to make the editor move the caret.
+pub const SET_SELECTION: &str = "editor/setSelection";
+/// The method the host uses to make the editor write a file.
+pub const WRITE_FILE: &str = "workspace/writeFile";
 /// The method that asks the host to stop.
 pub const SHUTDOWN: &str = "shutdown";
 /// The notification the host sends for its own log.
@@ -37,18 +49,24 @@ pub const LOG: &str = "log";
 pub const SHOW_MESSAGE: &str = "showMessage";
 
 /// A message that goes from one process to the other.
+///
+/// The order of the variants matters: the message is read without knowing
+/// which kind it is, and the first kind that fits wins. A **request** comes
+/// first, because an answer (`id` and `result`) would also fit a request
+/// whose `result` is optional — and the question would be lost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Message {
+    /// A question: from the editor to the host, or from the host to the
+    /// editor.
+    Request(Request),
     /// An answer to a request.
     Response(Response),
-    /// A question, from the editor to the host.
-    Request(Request),
     /// A notification: a message that is not answered.
     Notification(Notification),
 }
 
-/// A question for the host.
+/// A question, in either direction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     /// Always `2.0`.
@@ -185,6 +203,11 @@ pub fn execute_params(command: &str, args: Value) -> Value {
 /// A line that is not a message says why: the editor shows the line and the
 /// reason rather than dropping it, because a host that talks nonsense is a
 /// host the person has to fix.
+///
+/// A **request** from the host is a question the editor has to answer: the
+/// host asks the editor for the roots of the workspace, for the text of a
+/// file, for the file that is open now. The editor answers with the number
+/// the request carries, so that the answer finds its question.
 pub fn parse_line(line: &str) -> Result<Message, String> {
     let value: Value =
         serde_json::from_str(line).map_err(|error| format!("不是 JSON：{error}"))?;
@@ -196,22 +219,44 @@ pub fn parse_line(line: &str) -> Result<Message, String> {
     }
     if object.contains_key("method") {
         if object.contains_key("id") {
-            // The editor does not take requests from the host in the first
-            // version: the host asks, the editor answers — later.
-            return Err(format!(
-                "宿主发来了请求 {}，第一版只接收通知",
-                object
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            ));
+            // A question of the host: the editor has to answer it.
+            return serde_json::from_value::<Request>(value)
+                .map(Message::Request)
+                .map_err(|error| format!("请求读不出来：{error}"));
         }
-        return serde_json::from_value(value).map_err(|error| format!("通知读不出来：{error}"));
+        return serde_json::from_value::<Notification>(value)
+            .map(Message::Notification)
+            .map_err(|error| format!("通知读不出来：{error}"));
     }
     if object.contains_key("id") {
-        return serde_json::from_value(value).map_err(|error| format!("回答读不出来：{error}"));
+        return serde_json::from_value::<Response>(value)
+            .map(Message::Response)
+            .map_err(|error| format!("回答读不出来：{error}"));
     }
     Err("既不是回答也不是通知".to_owned())
+}
+
+/// The answer of the editor to a question of the host.
+pub fn response(id: u64, result: Value) -> Response {
+    Response {
+        jsonrpc: JSON_RPC.to_owned(),
+        id,
+        result: Some(result),
+        error: None,
+    }
+}
+
+/// The answer of the editor that says the question could not be answered.
+pub fn refusal(id: u64, code: i64, message: &str) -> Response {
+    Response {
+        jsonrpc: JSON_RPC.to_owned(),
+        id,
+        result: None,
+        error: Some(RpcError {
+            code,
+            message: message.to_owned(),
+        }),
+    }
 }
 
 /// The text of the `message` of a `log` or `showMessage` notification.
@@ -303,10 +348,63 @@ mod tests {
     }
 
     #[test]
-    fn a_request_of_the_host_is_not_taken_in_the_first_version() {
-        let said = parse_line(r#"{"jsonrpc":"2.0","id":9,"method":"showMessage"}"#)
-            .expect_err("requests are not taken");
-        assert!(said.contains("请求"), "got {said}");
+    fn a_request_of_the_host_is_a_question_the_editor_has_to_answer() {
+        let message = parse_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"workspace/readFile","params":{"path":"a.txt"}}"#,
+        )
+        .expect("the request is read");
+        match message {
+            Message::Request(request) => {
+                assert_eq!(request.id, 9);
+                assert_eq!(request.method, "workspace/readFile");
+                assert_eq!(request.params["path"], "a.txt");
+            }
+            other => panic!("expected a request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_answer_of_the_editor_is_not_mistaken_for_a_question() {
+        // The answer has no method, so it cannot be a question: the question
+        // would be lost if the answer were read as one.
+        let message = parse_line(r#"{"jsonrpc":"2.0","id":9,"result":{"text":"hi"}}"#)
+            .expect("the answer is read");
+        match message {
+            Message::Response(response) => {
+                assert_eq!(response.id, 9);
+                assert_eq!(response.result, Some(json!({ "text": "hi" })));
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_answer_of_the_editor_is_written_as_one_line() {
+        let line = serde_json::to_string(&response(4, json!({ "ok": true }))).expect("it is written");
+        assert!(!line.contains('\n'), "one message is one line");
+        let message = parse_line(&line).expect("it is read again");
+        match message {
+            Message::Response(response) => {
+                assert_eq!(response.id, 4);
+                assert_eq!(response.result, Some(json!({ "ok": true })));
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_the_editor_says_why() {
+        let line = serde_json::to_string(&refusal(5, -32601, "没有这个方法"))
+            .expect("it is written");
+        let message = parse_line(&line).expect("it is read again");
+        match message {
+            Message::Response(response) => {
+                let error = response.error.expect("the error is there");
+                assert_eq!(error.code, -32601);
+                assert_eq!(error.message, "没有这个方法");
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
     }
 
     #[test]

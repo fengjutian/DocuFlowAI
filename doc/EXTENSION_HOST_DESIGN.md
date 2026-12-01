@@ -90,18 +90,49 @@
 
 **还没做的**：过滤/搜索、鼠标悬停的详情、安装/卸载。
 
-### 4.2 扩展宿主（协议已落地，还没有接到窗口）
+### 4.2 扩展宿主（已接到窗口上，V0.10.0 DF-1001）
 
-- 宿主是一个进程（Node/TypeScript，跑在已有的 Node 运行时里），编辑器通过 **JSON-RPC over stdio** 跟它说话——**协议与客户端已经写好并用假宿主验过**；
+- 宿主是一个进程（Node/TypeScript，跑在已有的 Node 运行时里），编辑器通过 **JSON-RPC over stdio** 跟它说话——**协议、客户端、会话与真 Node 宿主都已经写好并验过**；
 - 启动时机由 `activationEvents` 决定（第一版先支持 `onCommand` 与 `*`）；
 - 编辑器发 `executeCommand`，宿主回结果；宿主可以发 `showMessage`、`applyEdit` 这类请求；
-- **还没有做的**：把宿主接到窗口上（什么时候起、命令怎么路由、宿主的通知怎么进状态栏），以及真 Node 宿主的脚本证据。
+- **接到窗口上的部分**（V0.10.0）：编辑器起宿主进程（`--extension-host` / `CODEWEAVER_EXTENSION_HOST`）、把**开着且有 `main`** 的扩展交过去、扩展的命令进命令表（分组是扩展名）、跑一条命令先请宿主 `activate` 那个扩展再 `executeCommand`、宿主的 `showMessage` 进状态栏、`log` 进开发者面板；**关掉的扩展不交给宿主，命令也从命令表里拿掉**；宿主起不来、扩展加载不起来、命令没人接，**都要明说**。
+- **还没有做的**：扩展 API 的完整面、扩展的安装与卸载、`activationEvents` 的完整语义、扩展的热重载、窗口级证据。
 
-**环境约束**（写在 `AGENTS.md` 里）：仓库里的二进制是低完整性，**起不了中等完整性的 `node.exe`**。因此宿主的验收要么把二进制复制到工作区之外跑（像 `git-unit-check.ps1` / `dap-real-check.ps1`），要么先用一个**假的宿主进程**（仓库里的测试二进制）把协议钉住。后者能进 `cargo test`，前者才是「真 Node」的证据——两份证据分开记。
+**环境约束**（写在 `AGENTS.md` 里）：仓库里的二进制是低完整性，**起不了中等完整性的 `node.exe`**。因此宿主的验收要么把二进制复制到工作区之外跑（像 `git-unit-check.ps1` / `dap-real-check.ps1`），要么先用一个**假的宿主进程**（仓库里的测试二进制）把协议钉住。后者能进 `cargo test`，前者才是「真 Node」的证据——两份证据分开记。真 Node 那一半的脚本是 `editor/tools/extension-host-check.ps1`（**不碰桌面**，本地就能跑）。
 
 ### 4.3 扩展 API 第一版
 
 命令、菜单、侧边栏视图、文件读写、编辑器访问（读文本、设选区、插入文本）。第一版刻意小：**先让一个真实的扩展能做一件小事**，再扩展面。
+
+**已经落地的那一小块**（V0.10.0 DF-1001 + DF-1002，够一个扩展真的跑起来、真的碰到编辑器）：
+
+```js
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    const folders = await context.workspaceFolders();  // 工作区有几个根
+    const file = await context.readFile("C:/proj/a.txt"); // { path, text }
+    const open = await context.activeFile();             // { path, text } | null
+    await context.replaceSelection("新的文本");           // 改当前打开的文件
+    await context.setSelection(3, 5);                   // 第 3 行第 5 列
+    await context.writeFile("C:/proj/b.txt", "内容");     // 写一个文件
+    context.log("a line of log");             // → 开发者面板的日志
+    context.showInformationMessage("跑完了");  // → 状态栏
+    return "done";                             // → executeCommand 的结果
+  });
+}
+```
+
+`context` 上有十一样东西：扩展的 id、扩展的文件夹、`registerCommand`、`log`、`showInformationMessage`、`workspaceFolders`、`readFile`、`activeFile`、`replaceSelection`、`setSelection`、`writeFile`。
+
+**对话是双向的**：后面这三个「问」的方法底下是**宿主反过来问编辑器**（`workspace/workspaceFolders`、`workspace/readFile`、`editor/activeFile`），编辑器**按编号回答**——所以扩展能同时等好几问，答案各自找各自的问题。**读不到的文件是被拒的，不是空文件**；**没有打开的文件是 `null`**。
+
+**写的三条规矩**：
+
+- **一次语义变更 = 一次事务**：扩展改了文本，**一次 `Ctrl+Z` 整体回退**（走编辑器自己的那套事务，不是绕过它改 buffer）。
+- **行列从 1 起算，列按字符算**（一行中文里「第 3 列」是第三个字）；行或列不在那儿就**拒**，并说清楚是第几行、文件有几行。
+- **开着的文件不能从外面写**：磁盘上的与屏幕上的会不是同一份文字，所以**拒**，并说清楚该用哪一个；没开着的写得成，而且**走编辑器自己的写路**（别人在磁盘上改过的文件不会被覆盖）。
+
+面再往两边长（改别的文件、视图、菜单）是 DF-1002 后半段的事。
 
 ### 4.4 安装与清单
 

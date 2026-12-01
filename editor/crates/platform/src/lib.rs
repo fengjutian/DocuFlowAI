@@ -8282,9 +8282,153 @@ impl NativeApplication {
                     self.note("扩展宿主退出了");
                     changed = true;
                 }
+                extension_host::HostEvent::Asked {
+                    id,
+                    method,
+                    params,
+                } => {
+                    self.answer_the_host(id, &method, &params);
+                    changed = true;
+                }
             }
         }
         changed
+    }
+
+    /// Answers a question of the host of the extensions.
+    ///
+    /// The host asks the editor for things the editor knows and the host
+    /// cannot: the roots of the workspace, the text of a file, the file that
+    /// is open now. A question that cannot be answered is **refused out
+    /// loud**: a host that waits for ever is a host the person has to
+    /// restart.
+    fn answer_the_host(&mut self, id: u64, method: &str, params: &serde_json::Value) {
+        // The answer is worked out first: the window is asked what it knows,
+        // and only then is the host written to.
+        //
+        // There are two kinds of question. The one that only asks is worked
+        // out from what the window knows; the one that makes the editor do
+        // something touches the text that is open or the files on the disk.
+        let answer = if extension_host::is_a_change(method) {
+            self.apply_the_change(method, params)
+        } else {
+            let roots = self.the_roots_to_search();
+            let workspace = &self.workspace;
+            let read = |path: &Path| -> Result<String, String> {
+                workspace
+                    .open(path)
+                    .map(|document| document.saved_text().to_owned())
+                    .map_err(|error| format!("读不了 {}：{error}", path.display()))
+            };
+            let active = self.panes[front_tab(&self.groups)]
+                .document
+                .as_ref()
+                .map(|document| (document.path(), document.saved_text()));
+            extension_host::answer_of(
+                &extension_host::Answers {
+                    roots: &roots,
+                    read: &read,
+                    active,
+                },
+                method,
+                params,
+            )
+        };
+        let Some(session) = self.extension_host.as_mut() else {
+            return;
+        };
+        let said = match answer {
+            Ok(result) => session.answer(id, result),
+            Err(reason) => session.refuse(id, -32601, &reason),
+        };
+        if let Err(error) = said {
+            self.note(&format!("扩展宿主的答案发不出去：{error}"));
+        }
+    }
+
+    /// Does what the host of the extensions asks the editor to do.
+    ///
+    /// The change to the text is **one transaction**: the user undoes the
+    /// whole of it with one undo, the way the undo of a formatting works.
+    fn apply_the_change(
+        &mut self,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match method {
+            "editor/replaceSelection" => {
+                let text = params
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let index = front_tab(&self.groups);
+                if self.panes[index].document.is_none() {
+                    return Err("没有打开的文件，改不了".to_owned());
+                }
+                extension_host::replace_selection(&mut self.panes[index].editor, text)?;
+                // The tab now says that it has changes that are not on disk,
+                // and the server has to hear about the new text: its answers
+                // are about the text that is on screen.
+                self.sync_dirty_flags();
+                self.tell_server_about_the_change();
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "editor/setSelection" => {
+                let line = params
+                    .get("line")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default() as usize;
+                let column = params
+                    .get("column")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default() as usize;
+                let index = front_tab(&self.groups);
+                if self.panes[index].document.is_none() {
+                    return Err("没有打开的文件".to_owned());
+                }
+                extension_host::set_selection(&mut self.panes[index].editor, line, column)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            "workspace/writeFile" => {
+                let path = params
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let text = params
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                self.write_a_file_for_the_host(Path::new(path), text)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            other => Err(format!("编辑器没有这个方法：{other}")),
+        }
+    }
+
+    /// Writes a file that the host of the extensions asked for.
+    ///
+    /// A file that is **open** is refused: the text on the screen and the
+    /// text on the disk would not be the same text, and the person would be
+    /// looking at one of them. The write goes through the workspace, so a
+    /// file that somebody else changed on the disk is not overwritten.
+    fn write_a_file_for_the_host(&mut self, path: &Path, text: &str) -> Result<(), String> {
+        let open = self
+            .panes
+            .iter()
+            .any(|pane| pane.document.as_ref().is_some_and(|d| d.path() == path));
+        if open {
+            return Err(format!(
+                "{} 正开着，请用编辑器改它",
+                path.display()
+            ));
+        }
+        let mut document = self
+            .workspace
+            .open(path)
+            .map_err(|error| format!("{} 读不出来：{error}", path.display()))?;
+        self.workspace
+            .save(&mut document, text)
+            .map_err(|error| format!("{} 写不进去：{error}", path.display()))
     }
 }
 
@@ -15937,6 +16081,102 @@ mod tests {
         assert!(!app.run_named_command("nothing.likes.this"));
         let status = app.status.clone().expect("the editor says something");
         assert!(status.contains("nothing.likes.this"), "got {status}");
+    }
+
+    #[test]
+    fn a_file_that_is_open_is_not_written_from_the_outside() {
+        let directory = scratch_dir("extension-write-open");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "what is in the file\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let said = app
+            .apply_the_change(
+                "workspace/writeFile",
+                &serde_json::json!({ "path": file.display().to_string(), "text": "new text" }),
+            )
+            .expect_err("the file is open");
+        assert!(said.contains("正开着"), "got {said}");
+        let text = fs::read_to_string(&file).expect("the file is read");
+        assert_eq!(text, "what is in the file\n", "the file was not touched");
+    }
+
+    #[test]
+    fn a_file_that_is_not_open_is_written() {
+        let directory = scratch_dir("extension-write-closed");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "what is in the file\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+
+        app.apply_the_change(
+            "workspace/writeFile",
+            &serde_json::json!({ "path": file.display().to_string(), "text": "new text" }),
+        )
+        .expect("the file is written");
+        let text = fs::read_to_string(&file).expect("the file is read");
+        assert_eq!(text, "new text", "the file has the new text");
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_not_written() {
+        let directory = scratch_dir("extension-write-missing");
+        let file = directory.join("nowhere.txt");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+
+        let said = app
+            .apply_the_change(
+                "workspace/writeFile",
+                &serde_json::json!({ "path": file.display().to_string(), "text": "new text" }),
+            )
+            .expect_err("there is no such file");
+        assert!(said.contains("读不出来"), "got {said}");
+        assert!(!file.exists(), "nothing was written");
+    }
+
+    #[test]
+    fn the_text_of_the_file_that_is_open_is_replaced_and_it_is_dirty_afterwards() {
+        let directory = scratch_dir("extension-replace");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "hello world\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+        app.pane_mut().editor.select_range(TextOffset(0), TextOffset(5));
+
+        app.apply_the_change(
+            "editor/replaceSelection",
+            &serde_json::json!({ "text": "goodbye" }),
+        )
+        .expect("the text is replaced");
+        assert_eq!(app.pane_mut().editor.text(), "goodbye world\n");
+
+        // The tab says that it has changes that are not on the disk.
+        assert!(app.pane_mut().is_dirty(), "the tab is dirty");
+    }
+
+    #[test]
+    fn there_is_no_text_to_replace_when_no_file_is_open() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        let said = app
+            .apply_the_change("editor/replaceSelection", &serde_json::json!({ "text": "x" }))
+            .expect_err("there is no file open");
+        assert!(said.contains("没有打开的文件"), "got {said}");
+    }
+
+    #[test]
+    fn the_caret_is_moved_where_the_host_says() {
+        let directory = scratch_dir("extension-caret");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "first\nsecond\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        app.apply_the_change(
+            "editor/setSelection",
+            &serde_json::json!({ "line": 2, "column": 3 }),
+        )
+        .expect("the caret moves");
+        assert_eq!(app.pane_mut().editor.caret().0, 8, "after 'sec'");
     }
 
     #[test]

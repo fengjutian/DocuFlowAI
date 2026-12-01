@@ -158,7 +158,8 @@ impl CommandPalette {
     /// Keeps the commands that hold what is written.
     ///
     /// The case of the letters does not count: `for` finds「格式化」as well
-    /// as `FOR`.
+    /// as `FOR`. The group is looked at too: the name of an extension finds
+    /// the commands of that extension.
     fn filter(&mut self) {
         let needle = self.input.text().trim().to_lowercase();
         self.shown = self
@@ -171,6 +172,7 @@ impl CommandPalette {
                 }
                 row.command.title.to_lowercase().contains(&needle)
                     || row.command.id.to_lowercase().contains(&needle)
+                    || row.command.category.to_lowercase().contains(&needle)
             })
             .map(|(index, _)| index)
             .collect();
@@ -292,12 +294,35 @@ pub fn draw(
         } else {
             Color::rgb(0.45, 0.49, 0.57)
         };
+        // The group the command belongs to is written before its name: the
+        // person sees which group the command is in — for a command of an
+        // extension, that group is the name of the extension.
+        let left = panel.origin.x + PADDING + 4.0;
+        let group = row.command.category.clone();
+        let group_width = if group.is_empty() {
+            0.0
+        } else {
+            measurer.measure(&group, 12.0).width
+        };
+        if !group.is_empty() {
+            scene.push_text(
+                group,
+                Rect::new(left, y + 5.0, group_width + 2.0, 16.0),
+                TextStyle {
+                    clip: viewport,
+                    color: Color::rgb(0.52, 0.57, 0.66),
+                    font_size: 12.0,
+                    line_height: 16.0,
+                    family: TextFamily::SansSerif,
+                },
+            );
+        }
         scene.push_text(
             row.command.title.clone(),
             Rect::new(
-                panel.origin.x + PADDING + 4.0,
+                left + group_width + if group_width > 0.0 { 6.0 } else { 0.0 },
                 y + 2.0,
-                panel.size.width * 0.7,
+                (panel.size.width * 0.7 - group_width).max(20.0),
                 ITEM_HEIGHT,
             ),
             TextStyle {
@@ -418,6 +443,33 @@ mod tests {
         palette.handle_key(&Key::<&str>::Named(NamedKey::ArrowDown), None, false);
         let command = palette.handle_key(&Key::<&str>::Named(NamedKey::Enter), None, false);
         assert_eq!(command, PaletteCommand::Run("editor.format".to_owned()));
+    }
+
+    #[test]
+    fn the_group_of_a_command_is_what_is_written_to_find_it() {
+        let mut palette = CommandPalette::open(&registry(), &Context::default());
+        // The group is part of what the panel looks for: the name of an
+        // extension finds the commands of that extension.
+        for letter in ["终", "端"] {
+            palette.handle_key(&Key::Character(letter), Some(letter), false);
+        }
+        let titles: Vec<&str> = palette
+            .rows()
+            .iter()
+            .map(|row| row.command.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["打开终端"]);
+    }
+
+    #[test]
+    fn the_group_of_a_command_is_carried_by_its_row() {
+        let palette = CommandPalette::open(&registry(), &Context::default());
+        let row = palette
+            .rows()
+            .into_iter()
+            .find(|row| row.command.id == "editor.format")
+            .expect("the command is listed");
+        assert_eq!(row.command.category, "编辑", "the group is in the row");
     }
 
     #[test]

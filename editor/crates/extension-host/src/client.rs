@@ -102,6 +102,22 @@ impl Client {
         self.write(&notification)
     }
 
+    /// Answers a question of the host.
+    ///
+    /// The number of the question is the number of the answer, so that the
+    /// host knows which question is answered — the host may have more than
+    /// one question waiting at the same time.
+    pub fn answer(&mut self, id: u64, result: Value) -> Result<(), HostError> {
+        let response = protocol::response(id, result);
+        self.write(&response)
+    }
+
+    /// Answers a question of the host that cannot be answered.
+    pub fn refuse(&mut self, id: u64, code: i64, message: &str) -> Result<(), HostError> {
+        let response = protocol::refusal(id, code, message);
+        self.write(&response)
+    }
+
     /// Writes one message as one line.
     fn write<M: serde::Serialize>(&mut self, message: &M) -> Result<(), HostError> {
         let mut line = serde_json::to_string(message)?;

@@ -30,7 +30,7 @@
 //! integrity label, and a low integrity process cannot start the Node of the
 //! machine. See `tools/extension-host-check.ps1`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use codeweaver_extensions::{Contribution, Installed, Manifest};
@@ -40,15 +40,28 @@ use codeweaver_platform::extension_host::{self, HostEvent, HostSession, Subject}
 ///
 /// The marks in it are plain words: the check looks for them in what the host
 /// said, and a word is easier to look for than a sentence.
+///
+/// The command **asks the editor** for the roots of the workspace and for the
+/// text of a file, and it **makes the editor do** two things: replace the
+/// selection of the file that is open, and write a file. The answers have to
+/// find their own questions, and the things the editor is asked to do are
+/// answered too — otherwise the extension waits for ever.
 const PROGRAM: &str = r#"
 export function activate(context) {
   context.registerCommand("one.go", async () => {
+    const folders = await context.workspaceFolders();
+    const file = await context.readFile(context.extensionPath + "/notes.txt");
+    await context.replaceSelection("EXT-REPLACED");
+    await context.writeFile(context.extensionPath + "/written.txt", "EXT-WRITTEN");
     context.log("EXT-LOG");
     context.showInformationMessage("EXT-MESSAGE");
-    return "EXT-RESULT";
+    return "EXT-RESULT folders=" + folders.join(",") + " text=" + file.text.trim();
   });
 }
 "#;
+
+/// The notes the extension reads.
+const NOTES: &str = "the notes of the check\n";
 
 /// The Node of the machine, when it is named.
 fn node() -> Option<String> {
@@ -92,13 +105,14 @@ fn write_an_extension() -> PathBuf {
         .join("one");
     std::fs::create_dir_all(&folder).expect("the folder is made");
     std::fs::write(folder.join("main.mjs"), PROGRAM).expect("the program is written");
+    std::fs::write(folder.join("notes.txt"), NOTES).expect("the notes are written");
     folder
 }
 
 /// The extension, as the discovery of the editor finds it.
-fn the_extension(folder: &PathBuf) -> Installed {
+fn the_extension(folder: &Path) -> Installed {
     Installed {
-        folder: folder.clone(),
+        folder: folder.to_path_buf(),
         manifest: Manifest {
             name: "one".to_owned(),
             display_name: "One".to_owned(),
@@ -118,14 +132,49 @@ fn the_extension(folder: &PathBuf) -> Installed {
 }
 
 /// Pumps the session until something is true, and gives up after a while.
+///
+/// The host may ask the editor something while the command is running. Those
+/// questions are answered here — the check plays the part of the editor, the
+/// way the window does in the editor itself.
 fn until<F>(session: &mut HostSession, what: &str, mut ready: F) -> Vec<HostEvent>
 where
     F: FnMut(&[HostEvent]) -> bool,
 {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut seen: Vec<HostEvent> = Vec::new();
+    let mut answered: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     while Instant::now() < deadline {
         seen.extend(session.pump());
+        for event in &seen {
+            let HostEvent::Asked { id, method, params } = event else {
+                continue;
+            };
+            if !answered.insert(*id) {
+                continue;
+            }
+            let answer = match method.as_str() {
+                "workspace/workspaceFolders" => {
+                    session.answer(*id, serde_json::json!({ "folders": ["C:/work"] }))
+                }
+                "workspace/readFile" => {
+                    let path = params
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    session.answer(*id, serde_json::json!({ "path": path, "text": NOTES }))
+                }
+                // The editor is asked to do something: it does it and says
+                // that it did.
+                "editor/replaceSelection" => {
+                    session.answer(*id, serde_json::json!({ "ok": true }))
+                }
+                "workspace/writeFile" => {
+                    session.answer(*id, serde_json::json!({ "ok": true }))
+                }
+                other => session.refuse(*id, -32601, &format!("没有这个方法：{other}")),
+            };
+            answer.expect("the answer is written");
+        }
         if ready(&seen) {
             return seen;
         }
@@ -209,13 +258,55 @@ fn a_real_host_loads_a_real_extension_and_runs_its_command() {
         HostEvent::Answer { error, result, .. } => {
             assert!(error.is_none(), "got {error:?}");
             let result = result.as_ref().expect("the host said what the command did");
+            let said = result.to_string();
             assert!(
-                result.to_string().contains("EXT-RESULT"),
-                "the result is what the extension returned: {result}"
+                said.contains("EXT-RESULT"),
+                "the result is what the extension returned: {said}"
+            );
+            // The extension asked the editor for the roots of the workspace,
+            // and the answer it got is the one the editor gave.
+            assert!(
+                said.contains("C:/work"),
+                "the answer of the editor was in what the command returned: {said}"
+            );
+            // The extension asked the editor for the text of a file, and the
+            // answer it got is the text of the file.
+            assert!(
+                said.contains("the notes of the check"),
+                "the text of the file was in what the command returned: {said}"
             );
         }
         other => panic!("expected an answer, got {other:?}"),
     }
+
+    // The extension made the editor do two things, and the editor was asked
+    // to do them with the right words.
+    let changes: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            HostEvent::Asked { method, params, .. } => {
+                let text = params
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Some((method.clone(), text))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        changes
+            .iter()
+            .any(|(method, text)| method == "editor/replaceSelection" && text == "EXT-REPLACED"),
+        "the editor was asked to replace the selection: {changes:?}"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|(method, text)| method == "workspace/writeFile" && text == "EXT-WRITTEN"),
+        "the editor was asked to write the file: {changes:?}"
+    );
 
     // What the extension said comes back as notifications: a line of log and
     // a message for the person.

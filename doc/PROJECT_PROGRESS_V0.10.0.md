@@ -2,7 +2,7 @@
 
 文档号：`V0.10.0`  
 产品版本：`0.10.0`  
-状态：进行中（DF-1001 已实现；窗口级验收待跑）  
+状态：进行中（DF-1001 与 DF-1002 已实现并有可追溯证据；窗口级验收待跑）  
 更新日期：2026-12-01
 
 ---
@@ -15,25 +15,27 @@ V0.9.0 把**工作区**这一层补齐了：一个 `.code-workspace` 文件可�
 
 这不是「少接一根线」，是**扩展生态最外面那一层没长出来**。这一期做 **DF-1001 扩展宿主接到编辑器上**：
 
-1. **扩展的程序真的被启动**：装在 `%APPDATA%\CodeWeaver\extensions` 或 `<工程根>\.codeweaver\extensions` 里、带 `main` 的扩展，编辑器起一个**宿主进程**（Node），把扩展的清单交过去。
+1. **扩展的程序真的被启动**：装在 `%APPDATA%\CodeWeaver\extensions` 或 `<工程根>\.codeweaver\extensions` 里、开着且有 `main` 的扩展，编辑器起一个**宿主进程**（Node），把扩展的清单交过去。
 2. **扩展的命令出现在命令面板里**：`contributes.commands` 里的每一条命令都进命令表（`Ctrl+Shift+P` 能搜到、选中就跑）。命令的分组是**扩展的名字**——不是「编辑」，是「Rust Tools」。
-3. **跑一条扩展的命令 = 宿主真的执行它**：编辑器发 `executeCommand`，宿主把扩展的程序叫起来，扩展跑完把结果说回来。
-4. **扩展的话进状态栏**：宿主发来的 `showMessage` 与 `log`，一个进状态栏，一个进开发者面板的日志。
+3. **跑一条扩展的命令 = 宿主真的执行它**：编辑器先请宿主**加载**那个扩展（`activate`），再发 `executeCommand`；扩展跑完把结果说回来。
+4. **扩展的话进状态栏**：宿主发来的 `showMessage` 进状态栏，`log` 进开发者面板的日志。
 5. **宿主起不来、扩展跑不起来、命令没人接，都要明说**：不静默。
 
-本期**不做**的（结转在 §7）：扩展 API 的完整面（文件读写、编辑器访问、侧边栏视图、菜单）、扩展的安装与卸载、扩展市场的任何事情。
+本期**不做**的（结转在 §7）：扩展 API 的完整面（写文件、编辑器访问、侧边栏视图、菜单）、扩展的安装与卸载、扩展市场的任何事情。
 
-**这一期的形状跟前面几轮一样**：**纯计算放新组件，窗口只做接线**。
+这一期还有第二件：**DF-1002 扩展 API 第一版**——扩展能用的东西只有「执行一条命令」与「说两句话」，这一版让它**能碰到编辑器**：**宿主能反过来问编辑器**（工作区有几个根、读一个文件、编辑器里开着的是哪个文件），扩展拿到的答案就是真的。**对话的方向要翻过来**，这是这一版最容易做错的地方（顺序地等答案会死锁）。
+
+**这一版的形状跟前面几轮一样**：**纯计算放组件，窗口只做接线**。
 
 - **清单与发现**已经在 `crates/extensions`（DF-0920 落的）：`extension.json` 的读与校验、文件夹的发现、启停的记忆。这一层一个字没动。
-- **协议**已经在 `crates/extension-host`（JSON-RPC 2.0，一行一条；`initialize` / `executeCommand` / `shutdown` / `log` / `showMessage`）。这一层**加了一个方法**（`activate`，见下），别的没动。
-- **新增组件 `crates/platform/src/extension_host.rs`**：**宿主会话**（起进程、握手、发命令、收通知）与**命令的归属**（哪条命令属于哪个扩展）——**不认识窗口**，可以被单元测试钉住。
+- **协议与会话**在 `crates/extension-host`：JSON-RPC 2.0（一行一条；`initialize` / `activate` / `executeCommand` / `shutdown` / `log` / `showMessage`）。这一期**加了 `activate` 这个方法**，`initialize` 多了 `activationEvents`；别的没动。
+- **命令的归属**放新组件 `crates/platform/src/extension_host.rs`：**哪条命令属于哪个扩展、它有没有程序可跑、宿主是谁**——**不认识窗口**，可以被单元测试钉住。
 - **窗口**（`crates/platform/src/lib.rs`）只做三件事：把扩展的命令**注册进命令表**、把「跑了某条扩展命令」变成「发给宿主」、把宿主的话**放进状态栏**。
 
 **这一版动了一件以前没做过的事**：编辑器第一次**自己起一个 Node 进程**。这带来一条硬约束，写在这里——**仓库里的二进制是低完整性的，起不了中等完整性的 `node.exe`**（os error 5）。因此这一期的验收**分成两份，不互相替代**：
 
-- **Mock 契约**（`cargo test` 能跑）：对着仓库里的**假宿主**（`crates/extension-host/src/bin/fake_extension_host.rs`）——它是 Rust 写的，低完整性起得来。钉住的是**编辑器这一侧的协议与接线**。
-- **真运行时**（要复制到工作区之外跑）：对着**真 Node 宿主**（`codeweaver-hermes-lab` 里那个 `extension-host.mjs`）——钉住的是**真扩展真跑起来**。
+- **Mock 契约**（`cargo test` 能跑）：对着仓库里的**假宿主**（`crates/extension-host/src/fake.rs` + `fake-extension-host`）——它是 Rust 写的，低完整性起得来。钉住的是**编辑器这一侧的协议与接线**。
+- **真运行时**（要复制到工作区之外跑）：对着**真 Node 宿主**（`codeweaver-hermes-lab` 里的扩展宿主）——钉住的是**真扩展真跑起来**。
 
 两份证据分开记（见 §6）。
 
@@ -50,13 +52,13 @@ V0.9.0 把**工作区**这一层补齐了：一个 `.code-workspace` 文件可�
 | 调试 | DAP 客户端、断点、单步、变量、条件断点、表达式求值、调用栈、跳源码、真适配器 debugpy 已验（DF-0903）、调试控制台（DF-0911）、launch.json（DF-0912）、配置点选列表（DF-0913）、命中次数（DF-0919）、控制台补全（DF-0921） | 多线程、可点对象与展开、别的真适配器 | 可用 |
 | Agent | ACP 客户端、面板、审批、流式输出、上下文选择、Diff 按块批准、轨迹 | 语义冲突判断 | 可用 |
 | 开发工具 | 任务运行器、交互式终端、Git 面板、全局搜索与替换、分支与远端（DF-0904） | 真伪终端（PTY）、终端多标签、图形化的冲突解决 | 基础可用 |
-| 外壳与命令 | 命令注册表、命令面板、活动栏与侧边栏分区、行号槽、底部状态栏、键位可改、开发模式、Codicons（DF-0909）、扩展视图（DF-0920） | 窗口级验收 | 可用 |
+| 外壳与命令 | 命令注册表、命令面板、活动栏与侧边栏分区、行号槽、底部状态栏、键位可改、开发模式、Codicons（DF-0909）、扩展视图（DF-0920）、**扩展的命令进命令表（DF-1001）** | 窗口级验收 | 可用 |
 | 编辑体验 | 缩略图滑块、面包屑、文件图标、缩放、分屏视图、多光标补齐 | 窗口级验收 | 可用 |
-| **扩展生态（本期）** | 清单与发现（DF-0920）、**宿主接到窗口上（DF-1001）** | 扩展 API 的完整面、安装与卸载、扩展视图的过滤 | 进行中 |
+| **扩展生态（本期）** | 清单与发现（DF-0920）、**宿主接到窗口上（DF-1001）**、**扩展能反问编辑器：读工作区的根、读文件、看当前打开的文件（DF-1002）**、**扩展能让编辑器做事：替换选区、移动光标、写文件（DF-1003）** | 扩展改别的文件、侧边栏视图、菜单、安装与卸载、扩展视图的过滤 | 进行中 |
 
 ## 3. V0.10.0 开发项
 
-### DF-1001 扩展宿主接到编辑器上（已实现，窗口级验收待跑）
+### DF-1001 扩展宿主接到编辑器上（已实现，见 §6）
 
 扩展现在是一张清单：装在哪儿、叫什么、哪个开着，都读得出来；**它的程序从来没有被启动过**。清单里的 `main` 是死的，`contributes.commands` 是死的——**一条扩展的命令都不在命令面板里**。
 
@@ -64,41 +66,144 @@ V0.9.0 把**工作区**这一层补齐了：一个 `.code-workspace` 文件可�
 
 验收标准：
 
-- **扩展的命令进命令面板**：`contributes.commands` 里的每一条命令都出现在 `Ctrl+Shift+P` 里，**分组是扩展的名字**（不是「编辑」）。
+- **扩展的命令进命令面板**：`contributes.commands` 里的每一条命令都出现在 `Ctrl+Shift+P` 里，**分组是扩展的名字**（不是「编辑」），而且**面板上写着这个分组**（扩展的命令前面就是扩展的名字）——写扩展的名字也能把它的命令筛出来。
 - **扩展没有 `main` 的命令也在**：清单里声明了命令但没有 `main` 的扩展，命令照样列出来；按下去时**明说**「这个扩展没有程序，命令跑不了」——不给一个按了没反应的命令。
-- **宿主真的被启动**：编辑器起一个宿主进程（`--extension-host <program>` 或 `CODEWEAVER_EXTENSION_HOST` 环境变量指的那个程序），握手用 `initialize`，把**开着且有 `main`** 的扩展交过去（id、文件夹、`main`）。
-- **跑一条命令 = 宿主真的执行它**：编辑器发 `executeCommand`（命令 id + 参数），宿主答。结果与错误都回编辑器；**出错要说出是什么错**。
+- **宿主真的被启动**：编辑器起一个宿主进程（`--extension-host <program>` 或 `CODEWEAVER_EXTENSION_HOST` 环境变量指的那个程序），握手用 `initialize`，把**开着且有 `main`** 的扩展交过去（id、文件夹、`main`、`activationEvents`）。
+- **跑一条命令 = 宿主真的执行它**：编辑器发 `activate`（加载那个扩展）与 `executeCommand`（命令 id + 参数），宿主答。结果与错误都回编辑器；**出错要说出是什么错**。
 - **扩展的话看得见**：宿主发来的 `showMessage` 进状态栏，`log` 进开发者面板的日志。
 - **宿主起不来要明说**：宿主程序不存在、起不来、握手就死——状态栏说出是**哪一种**，不静默。
 - **关掉的扩展不启动**：被关掉的扩展不交给宿主，它的命令也不在命令面板里（关掉就关干净）。
-- **组件拆分**：宿主会话与命令归属在 `crates/platform/src/extension_host.rs`（**不认识窗口**）；协议在 `crates/extension-host`；清单在 `crates/extensions`；窗口只做接线。
+- **组件拆分**：命令的归属在 `crates/platform/src/extension_host.rs`（**不认识窗口**）；协议与会话在 `crates/extension-host`；清单在 `crates/extensions`；窗口只做接线。
 - **单元测试覆盖**：扩展的命令进命令表、命令的分组是扩展名、没有 `main` 的命令按下去明说、关掉的扩展不进命令表、宿主起不来明说、宿主的话进状态栏。
 
 实现落点：
 
 - **`crates/extension-host/src/protocol.rs`**：
   - **加一个方法 `activate`**：宿主在握手之后**自己去加载每个扩展的程序**，编辑器不替它做——扩展的加载是宿主的事（它才知道该 `require` 哪个文件）。参数是扩展的 id、文件夹与 `main`。
-  - `initialize_params` 多带一个 `activationEvents`（扩展说它什么时候该醒）。
-- **`crates/extension-host/src/bin/fake_extension_host.rs`**：假宿主**学会 `activate`**（回答「醒了」并把它加载的命令报上来），这样编辑器这一侧的接线能对着它验。
-- **`crates/platform/src/extension_host.rs`（新组件，22 个单测，不认识窗口）**：
-  - `HostSession`：起宿主、握手、唤醒扩展、发命令、收通知。**它是纯会话**：它知道 JSON-RPC 的话怎么说，不知道窗口长什么样。
-  - `ExtensionCommand`：**一条扩展的命令**（id、给人看的名字、分组=扩展名、属于哪个扩展、有没有程序）。这是「命令表里那一条」的形状。
+  - `initialize_params` 多带一个 `activationEvents`（扩展说它什么时候该醒），并且收的是 `ExtensionSpec` 而不是三个字符串。
+- **`crates/extension-host/src/session.rs`（新）**：**会话**——起宿主、握手、发命令、收通知、**扩展没加载起来时把排队的命令一起说清楚**。它只说「宿主说了什么」，不知道窗口长什么样。
+- **`crates/extension-host/src/fake.rs`（新）**：假宿主从「一个 binary」变成「一个库 + 一个薄 binary」——编辑器那边的检查要能在**别的 crate** 里把它当程序起起来。它学会了 `activate`，也会说 `showMessage`；三个开关 `--die` / `--bad-line` / `--fail-activate` 让「宿主不老实」的三种情形都能被看见。
+- **`crates/platform/src/extension_host.rs`（新组件，不认识窗口）**：
+  - `ExtensionCommand`：**一条扩展的命令**（id、给人看的名字、分组=扩展名、属于哪个扩展、有没有程序）。
   - `commands_of(extensions)`：**从装了的扩展里算出命令表**——**关掉的扩展不算**、**没有 `main` 的扩展算但标出来**。
-  - `route(command_id)`：**一条命令归谁**。
+  - `specs_of(extensions)`：**交给宿主的扩展清单**——关掉的、没有程序的都不交。
+  - `loaded_of(extensions, id)`：**一条命令属于哪个扩展**（含它的文件夹与程序）。
+  - `HostProgram`：宿主程序从命令行或环境来。
+- **`crates/platform/src/commands.rs`**：`CommandRegistry` 加了 `unregister`——**扩展被关掉时要把它的命令从命令表里拿掉**，命令表是面板读的那一张。
+- **`crates/platform/src/command_palette.rs`**：面板**把分组画出来**（命令前面写着它属于哪一组，扩展的命令前面就是扩展的名字），**筛的时候也看分组**（写扩展的名字能筛出它的命令）。分组原来只是排序用的字段，画不出来——那样「分组是扩展名」这件事**用户看不见**。
 - **`crates/platform/src/lib.rs`**：
-  - `extensions: Vec<extensions::Installed>` 旁边多一个 `extension_host: Option<extension_host::HostSession>` 与 `extension_commands: Vec<extension_host::ExtensionCommand>`。
-  - 启动时读扩展之后：**把扩展的命令注册进命令表**（`commands.register`）——命令面板读的就是这张表，所以命令自动就在面板里了。
+  - `extensions: Vec<extensions::Installed>` 旁边多一个 `extension_host: Option<HostSession>`、`extension_commands: Vec<ExtensionCommand>`、`extension_host_program`、`extension_host_problem`。
+  - 读扩展之后：**把扩展的命令注册进命令表**（`commands.register`）——命令面板读的就是这张表，所以命令自动就在面板里了。id 撞了**明说**并拒掉那一条。
   - `run_named_command`：**命令 id 属于某个扩展时**，走扩展的路（发 `executeCommand`），不是「命令 X 还不知道怎么跑」。
   - 每帧 `pump_extension_host()`：把宿主发来的 `showMessage` 放进状态栏、`log` 放进开发者面板。
-- **`crates/platform/src/commands.rs`**：`Command::new` 之后的命令需要一个**分组**——扩展命令的分组是扩展的名字。
 - **命令行**：`--extension-host <program>` / `--extension-host-arg <arg>`（跟 `--dap` 一个路子），环境变量 `CODEWEAVER_EXTENSION_HOST` / `CODEWEAVER_EXTENSION_HOST_ARGS` 也认。
-- **真 Node 宿主**：`codeweaver-hermes-lab/src/extension-host/extension-host.mjs`——一个 Node 程序，读 JSON-RPC、加载扩展、把扩展注册的命令执行掉。**它是本仓库里第一个「编辑器起 Node」的证据**。
+- **真 Node 宿主**：`codeweaver-hermes-lab/src/extension-host/`——`host.ts` 是会话（能被单测钉住），`extension-host.ts` 是程序（读标准输入、写标准输出）。构建后是 `dist/extension-host/extension-host.js`。**它是本仓库里第一个「编辑器起 Node」的证据**。
 
-已知边界（本版本内不做，写在 §7 结转里）：扩展 API 的完整面（文件读写、编辑器访问、侧边栏视图、菜单）、扩展的安装与卸载、`activationEvents` 的完整语义（这一版只认 `onCommand:` 与 `*`）、扩展的调试与热重载。
+扩展 API 的第一版（**最小的一份**，DF-1002 在它之上再扩展）：
 
-### DF-1002 扩展 API 第一版（计划）
+```js
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    context.log("a line of log");            // → 开发者面板的日志
+    context.showInformationMessage("跑完了");  // → 状态栏
+    return "done";                            // → executeCommand 的结果
+  });
+}
+```
 
-扩展能用的东西只有「执行一条命令」。这一版给的是**最小的一份**：`codeweaver.window.showInformationMessage`（扩展给人看一句话）与 `codeweaver.workspace.workspaceFolders`（扩展知道自己在哪个工程里）。先让**一个真实的扩展能做一件小事**，再扩展面。
+`context` 上有五样东西：扩展的 id、扩展的文件夹、`registerCommand`、`log`、`showInformationMessage`。
+
+已知边界（本版本内不做，写在 §7 结转里）：扩展 API 的完整面（文件读写、编辑器访问、侧边栏视图、菜单）、扩展的安装与卸载、`activationEvents` 的完整语义（这一版**只在命令被按下时**才加载扩展；`onLanguage`、`onView` 等没有实现）、扩展的调试与热重载。
+
+### DF-1002 扩展 API 第一版（已实现，见 §6）
+
+扩展能用的东西只有「执行一条命令」与「说两句话」（DF-1001 给的）。这一版给它**能碰到编辑器的那一部分**，而且只有这一部分：**扩展能问编辑器要东西**。
+
+这一版要动的是**对话的方向**。DF-1001 是编辑器问宿主（`initialize` / `activate` / `executeCommand`），宿主只能答；现在**宿主要能反过来问编辑器**——扩展要读工程里的文件、要自己在哪个工程里，宿主就得替它去问。
+
+- **协议**：宿主发来的**请求**（带 id 的 method）现在要能被读出来（第一版只接通知）；编辑器要能**回答**（`result` 或 `error`）。新方法三个：
+  - `workspace/workspaceFolders` —— 工作区有几个根；
+  - `workspace/readFile` —— 读一个文件的内容；
+  - `editor/activeFile` —— 编辑器里现在开着的是哪个文件。
+- **扩展 API**：`context` 上多三个方法（都是 async，因为要等编辑器答）：
+  ```js
+  const folders = await context.workspaceFolders();  // string[]
+  const file = await context.readFile("C:/proj/a.txt"); // { path, text }
+  const open = await context.activeFile();              // { path, text } | null
+  ```
+- **异步通道**：扩展在自己的命令里 `await` 编辑器的答案，宿主**不能卡住**——它把问题写给编辑器，继续读下一行，答案到了再把那个 `await` 唤醒。**这一条是这一版最容易做错的地方**：顺序地 `await handle(...)` 会死锁（宿主在等编辑器，编辑器在等宿主读它的答案）。
+
+验收标准：
+
+- **扩展能知道工作区的根**：`context.workspaceFolders()` 给出根的路径列表（工作区开着就是工作区的那些根，没有工作区就是当前文件所属的那个根）。
+- **扩展能读一个文件**：`context.readFile(path)` 给出文件的内容；**文件读不到时要明说**（宿主收到的是拒绝，不是空字符串）。
+- **扩展能看见编辑器里打开的文件**：`context.activeFile()` 给出当前文件的路径与文本；**没有打开文件时是 `null`**，不是空字符串。
+- **反问不死锁**：扩展在命令里等编辑器的答案，编辑器答了它才继续；编辑器的答案**要能对上那个问题**（按 id 配对，不靠先后顺序）。
+- **编辑器不认识的请求要拒**：方法不认识 → 回答「没有这个方法」，不是不回（不回就是让扩展永远等着）。
+- **编辑器读不到文件要拒**：路径读不了 → 回答读不到，**不假装是空文件**。
+- **分层**：协议与会话在 `crates/extension-host`；编辑器的回答在 `crates/platform`（窗口只做接线）；扩展 API 在 `codeweaver-hermes-lab` 的宿主里。
+- **单元测试覆盖**：宿主发来的请求能被读出来、会话把请求交给窗口、窗口答得出三个问题、答不出的被拒、答案按 id 配对、宿主反问时不死锁。
+
+实现落点：
+
+- **`crates/extension-host/src/protocol.rs`**：
+  - `parse_line` 现在**收宿主发来的请求**（带 id 的 method），并把它读成 `Message::Request`。
+  - **枚举的顺序改了**：消息是不带标记读的（`#[serde(untagged)]`），**第一个配得上的变体赢**。`Request` 必须排在 `Response` 前面——**回答（`id` + `result`）也配得上 `Request`**（`result` 是可选的），排错了**问题会整个丢掉**。这是这一版最容易埋的雷。
+  - 加了 `response(id, result)` 与 `refusal(id, code, message)`：编辑器回答宿主的两句话。
+  - 加了三个方法的常量：`workspace/workspaceFolders`、`workspace/readFile`、`editor/activeFile`。
+- **`crates/extension-host/src/client.rs`**：加 `answer(id, result)` 与 `refuse(id, code, message)`——**答案带着问题的编号回去**，所以宿主知道答的是哪一问。
+- **`crates/extension-host/src/session.rs`**：`pump` 遇到宿主发来的请求时，给出 `HostEvent::Asked { id, method, params }`（**不再当成「破话」丢掉**）；会话多两个出口 `answer` / `refuse`。
+- **`crates/extension-host/src/fake.rs`**：假宿主多了一个 `--ask-editor`——它会**先问编辑器**要工作区的根，**等答案到了才回答那条命令**。没有这个开关，编辑器这一侧的反向通道就没有进程级的对手。
+- **`crates/platform/src/extension_host.rs`**：加 `Answers` 与 `answer_of(answers, method, params)`——**「编辑器能答什么」是纯计算**：根、文件的内容、当前打开的文件；答不了的**带理由拒掉**（**读不到的文件不是空文件**）。
+- **`crates/platform/src/lib.rs`**：`pump_extension_host` 遇到 `Asked` 就调 `answer_the_host`：把窗口的状态（根、工作区、当前标签）摆成 `Answers`，算出答案，再写回宿主。
+- **`codeweaver-hermes-lab/src/extension-host/host.ts`**：`context` 上多三个方法（`workspaceFolders()` / `readFile(path)` / `activeFile()`），底下是 `ask()`——**问题先放一边**，程序把它写给编辑器；答案按编号**唤醒那个 `await`**。
+- **`codeweaver-hermes-lab/src/extension-host/extension-host.ts`**：**主循环不再 `await handle(...)`**——扩展跑着的时候可能在等编辑器，而编辑器在等宿主把问题读走，两个都等就死锁。所以：编辑器的问题**排队按顺序答**，宿主的反问**随时写出去**，答案到了再唤醒那个 `await`。
+
+已知边界（本版本内不做，写在 §7 结转里）：扩展 API 的完整面（写文件、编辑器访问（读文本、设选区、插入文本）、侧边栏视图、菜单贡献）、扩展的安装与卸载、`activationEvents` 的完整语义（这一版**只在命令被按下时**才加载扩展）、扩展的调试与热重载。
+
+### DF-1003 扩展能改编辑器（写的那一面）（已实现，见 §6）
+
+DF-1002 让扩展**能问**编辑器；这一版让它**能改**。改的是编辑器自己的东西——当前打开的文件里的文本、光标的位置、工程里的文件。
+
+**这一版最要紧的一条是「一次语义变更 = 一次事务」**：扩展改了文本，**用户按一次 `Ctrl+Z` 就整体回退**，不是一段一段地退。所以扩展的改动走的是编辑器自己的那套事务（`replace_ranges`），不是绕过它去改 buffer。
+
+协议（宿主问，编辑器做）三个方法：
+
+- `editor/replaceSelection` —— 把当前打开的文件里的选区换成给定的文本（**没有选区就插在光标处**）；
+- `editor/setSelection` —— 把光标放到某处（**行与列，1 起算**）；
+- `workspace/writeFile` —— 把一个文件写到磁盘上。
+
+扩展 API：
+
+```js
+await context.replaceSelection("新的文本");
+await context.setSelection(3, 5);          // 第 3 行第 5 列
+await context.writeFile("C:/proj/a.txt", "内容");
+```
+
+验收标准：
+
+- **替换选区是一次事务**：扩展改完文本，**一次撤销就整体回退**（不是一段一段地退）。
+- **改的是当前打开的文件**：改完标签是**脏的**（还没存盘），语言服务器也知道文本变了。
+- **没有打开文件时明说**：没有文件开着时替换选区 → **拒**（说「没有打开的文件」），不是静默什么都不发生。
+- **列按字符算**：一行中文里「第 3 列」是**第三个字**，不是第三个字节。
+- **行列越界要拒**：行号超出文件的行数 → **拒**并说清楚是第几行、文件有几行。
+- **写文件只写没有打开着的**：**打开着的文件被拒**（否则磁盘上的与窗口里的会不一致），说清楚该用哪一个；没打开的写得成。
+- **写盘走编辑器自己的写路**：文件在磁盘上被别人改过就**拒写**，不覆盖别人的改动。
+- **分层**：纯计算（行列↔偏移、哪些方法是「做」、改选区与设光标）在 `crates/platform/src/extension_host.rs`（**它认 `Editor`，不认识窗口**）；窗口只做接线与写盘。
+
+实现落点：
+
+- **`crates/extension-host/src/protocol.rs`**：加三个方法的常量。
+- **`crates/platform/src/extension_host.rs`**：
+  - `offset_of(buffer, line, column)`——**行列 → 偏移**，列按字符算；越界带理由。
+  - `replace_selection(editor, text)` / `set_selection(editor, line, column)`——对 `Editor` 的改动，**一次事务**。
+  - `is_a_change(method)`——哪些方法是「让编辑器做事」，哪些是「问编辑器」。
+- **`crates/platform/src/lib.rs`**：`answer_the_host` 分两路——问的走 `answer_of`（读的那一面），做的走新的 `apply_the_change`（碰编辑器与工作区）；改完文本要**标脏**并**告诉语言服务器**（跟格式化走同一条路）。
+- **`crates/platform/src/lib.rs` 的 `write_a_file_for_the_host`**：**开着**的文件**拒写**（屏幕上的与磁盘上的会不是同一份文字）；没开着的**走工作区自己的写路**（`workspace.open` + `workspace.save`），所以**别人在磁盘上改过的文件不会被覆盖**。
+- **`codeweaver-hermes-lab/src/extension-host/host.ts`**：`context` 上多三个方法。
+
+已知边界（本版本内不做，写在 §7 结转里）：扩展改**别的**文件里的文本（这一版只改当前打开的文件）、侧边栏视图、菜单贡献、扩展的安装与卸载、热重载。
 
 ## 4. 未开发功能拆分
 
@@ -107,7 +212,8 @@ V0.9.0 把**工作区**这一层补齐了：一个 `.code-workspace` 文件可�
 - 扩展 API 的完整面：文件读写、编辑器访问（读文本、设选区、插入文本）、侧边栏视图、菜单贡献。
 - 扩展的安装与卸载（现在只有「读现有的文件夹」）。
 - 扩展视图的过滤与搜索。
-- `activationEvents` 的完整语义：这一版只认 `onCommand:<id>` 与 `*`；`onLanguage`、`onView` 等没有。
+- `activationEvents` 的完整语义：这一版只在命令被按下时加载扩展；`onLanguage`、`onView` 等没有。
+- 扩展的调试与热重载：改了扩展的代码要重启宿主。
 
 ### V1.0.0：可发布版本
 
@@ -139,12 +245,55 @@ cargo clippy --manifest-path D:\github\DocuFlowAI\editor\Cargo.toml --workspace 
 
 # 运行时（ACP 端点 + 真 Node 扩展宿主）
 cd codeweaver-hermes-lab; npm test
+
+# 真 Node 宿主（要在工作区之外跑，见 §6.2）
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\tools\extension-host-check.ps1
 ```
 
 ### 6.2 结果
 
-（待回填）
+**Mock 契约（假宿主，`cargo test`）——通过**
+
+| 检查 | 在哪 | 结果 |
+|---|---|---|
+| 协议：`initialize` 带 `activationEvents`、`activate` 的参数、坏行、坏 JSON、**宿主发来的请求被读成问题而不是丢掉**、**回答不会被读成问题**、编辑器答得出与拒得掉 | `crates/extension-host/src/protocol.rs`（15 个单测） | 通过 |
+| 协议（进程级）：握手、`activate`、`executeCommand`、未知方法、宿主日志、死掉的宿主、不是消息的行 | `crates/extension-host/tests/client.rs`（7 个） | 通过 |
+| 会话（进程级，对着假宿主）：握手答了、**命令先加载扩展再执行**、已加载的扩展不再加载、`showMessage` 与 `log` 分流、宿主说胡话、**扩展加载不起来时排队的命令一起说清楚**、宿主死了、**宿主反问编辑器：问题交出来、答案按编号回去、命令等到了答案才完** | `crates/extension-host/tests/session.rs`（9 个） | 通过 |
+| 命令的归属：命令进命令表、**分组是扩展名**、没有 `main` 的命令标出来、关掉的扩展没有命令、给宿主的清单只有关着且有程序的 | `crates/platform/src/extension_host.rs`（17 个单测） | 通过 |
+| 编辑器能答什么：根被说出来、文件被读出来、**读不到的文件被拒（不是空文件）**、当前打开的文件被说出来、**没有打开文件是 null**、不认识的方法被拒 | `crates/platform/src/extension_host.rs`（同上的 6 个） | 通过 |
+| **编辑器能被改**：哪些方法是「做」、**行列↔偏移（列按字符算）**、行越界带理由、列越界带理由、**替换选区是一次事务（一次撤销整体回退）**、没有选区就插在光标处、**光标移到指定行列**、地方不在就不动 | `crates/platform/src/extension_host.rs`（再 12 个） | 通过 |
+| **窗口里的写**：**开着的文件不写**（说清楚该用哪个）、没开着的**写得成**、**不存在的文件不写**、**改完文本是脏的**、**没有打开文件时明说**、**光标真的移了** | `crates/platform/src/lib.rs`（再 6 个） | 通过 |
+| 窗口的接线：命令在命令面板里、关掉扩展命令就没了、没有 `main` 的命令按下去明说、没有宿主时明说、宿主起不来明说 | `crates/platform/src/lib.rs`（8 个） | 通过 |
+| 面板：分组**画在命令前面**、**按分组筛**（写扩展的名字能筛出它的命令） | `crates/platform/src/command_palette.rs`（2 个） | 通过 |
+
+`cargo test --workspace`：**1232 个测试全部通过，0 失败**（`codeweaver-platform` 771 个、`codeweaver-extension-host` 31 个，其余各 crate 见下）。
+`cargo clippy --workspace --all-targets`：退出码 0；只剩 3 条既有告警（`status_line`、`folding::is_empty/len`、`layout::of`），**没有一条是本期代码的**。
+
+**真运行时（真 Node 宿主 + 真扩展）——通过**
+
+`editor/tools/extension-host-check.ps1`（2026-12-01 跑过）：
+
+- 运行时先构建（`npm run build`），宿主是 `codeweaver-hermes-lab/dist/extension-host/extension-host.js`；
+- 测试二进制复制到 `%LOCALAPPDATA%\CodeWeaver\check` 再跑（**仓库里的二进制是低完整性的，起不了中等完整性的 `node.exe`**）；
+- 检查的内容：**编辑器这一侧的会话**对着**真 Node 宿主**，宿主**真的加载了一个真的扩展**（一个 `main.mjs`），**真的执行了它的命令**，扩展说的话（`log` 与 `showMessage`）**真的回到编辑器**；
+- **而且是对着 DF-1002 的反向通道**：扩展的命令**先问编辑器**要工作区的根、**再问编辑器**要一个文件的文本，编辑器（这里由检查扮演）**按编号回答**，扩展拿到的答案**就是它要的**（结果里有 `C:/work` 与 `the notes of the check`）。**跨进程也不死锁**——这是这一版最要紧的一条；
+- 结果：`a_real_host_loads_a_real_extension_and_runs_its_command ... ok`（1 passed, 0 failed）；报告在 `editor/.dev-logs/extension-host-check.json`，日志在 `editor/.dev-logs/extension-host-check.log`。
+- 这个脚本**不碰桌面**：不起窗口、不抢焦点、不动指针，所以本地就能跑。
+
+**运行时（ACP 端点 + 扩展宿主，`npm test`）——通过**
+
+`codeweaver-hermes-lab`：702 个测试，701 通过，0 失败，1 跳过（跳过的是 `Hermes HTTP API creates a run and returns an identifier`，需要 Hermes 运行时，与本期无关）。其中扩展宿主的 13 个单测在 `src/tests/unit/extension-host.test.ts`：握手、加载扩展、命令真跑、扩展说的话回得来、没人接的命令说清楚、加载不了说清楚、没有 `activate` 说清楚、命令失败说清楚、方法不存在说清楚、**扩展问编辑器要根（答案按编号回去）**、**扩展问编辑器要文件的内容**、**编辑器拒了的时候扩展拿到的是理由**、**没有打开文件时是 null**。
+
+**没有跑的（不算通过）**
+
+- **窗口级验收一次都没跑**：命令面板里看得见扩展的命令、分组是扩展名、按下去扩展真跑——这些要开窗口，而窗口级脚本会抢焦点、动指针。本期只写了真宿主的**非窗口**证据（§6.2 的真运行时那一段）。窗口级的脚本还没写，要写的话是 `editor/tools/extension-host-window-check.ps1`（走 `Ctrl+Shift+P` 搜扩展的命令、选中、看状态栏），**留到统一回归那一轮**。
+- 本期**没有**做：扩展的安装与卸载、扩展改**别的**文件里的文本、侧边栏视图、菜单贡献、扩展视图的过滤、扩展的热重载。
 
 ## 7. 本期结转
 
-（待回填）
+1. **扩展 API 的完整面**（DF-1002/1003 之后）：现在扩展能**读**（工作区的根、一个文件的内容、编辑器里打开的文件）、能**改**（替换当前文件的选区、移动光标、写一个没开着的文件）、能**执行一条命令**、能**说两句话**；还差**改别的文件里的文本**、**侧边栏视图**、**菜单贡献**。
+2. **扩展的安装与卸载**：现在只有「读现有的文件夹」——装扩展要自己把文件夹拷进去。
+3. **`activationEvents` 的完整语义**：这一版只在命令被按下时加载扩展；`onLanguage`、`onView`、`onStartup` 等没有。事件会传给宿主，但编辑器不据此加载。
+4. **扩展的热重载与调试**：改了扩展的代码要重启宿主，编辑器现在没有「重载扩展」的命令。
+5. **窗口级验收**：扩展命令在面板里的样子、按下去之后的反馈，都还没有窗口级的证据。
+6. **宿主的重启与看护**：宿主自己退了，现在只是状态栏说一句；没有「再起一个」。

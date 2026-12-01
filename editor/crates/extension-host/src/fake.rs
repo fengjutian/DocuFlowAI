@@ -12,7 +12,10 @@
 //!
 //! * `--die` — the host exits before it says anything;
 //! * `--bad-line` — the host writes a line that is not a message first;
-//! * `--fail-activate` — the host cannot load an extension, and says so.
+//! * `--fail-activate` — the host cannot load an extension, and says so;
+//! * `--ask-editor` — the host **asks the editor** for the roots of the
+//!   workspace before it answers a command, the way a real host does when an
+//!   extension asks for them.
 
 use std::io::{BufRead, Write};
 
@@ -44,6 +47,11 @@ pub fn run() {
         "params": { "level": "info", "message": "fake host says hello" },
     }));
 
+    // The question the host asked the editor, and the command that waits for
+    // the answer.
+    let mut question: Option<(u64, u64)> = None;
+    let mut next_question = 9_000;
+
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -58,6 +66,24 @@ pub fn run() {
             }));
             continue;
         };
+        // The answer of the editor to the question of the host.
+        if let Some((asked, command)) = question
+            && message.get("method").is_none()
+            && message.get("id").and_then(Value::as_u64) == Some(asked)
+        {
+            question = None;
+            let folders = message
+                .get("result")
+                .and_then(|result| result.get("folders"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            say(json!({
+                "jsonrpc": "2.0",
+                "id": command,
+                "result": { "ran": "with-the-folders", "folders": folders },
+            }));
+            continue;
+        }
         let id = message.get("id").and_then(Value::as_u64).unwrap_or(0);
         let method = message
             .get("method")
@@ -98,6 +124,20 @@ pub fn run() {
                     .and_then(|params| params.get("command"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if arguments.iter().any(|argument| argument == "--ask-editor") {
+                    // The host asks the editor for the roots of the
+                    // workspace, and the answer to the command waits for it.
+                    let asked = next_question;
+                    next_question += 1;
+                    question = Some((asked, id));
+                    say(json!({
+                        "jsonrpc": "2.0",
+                        "id": asked,
+                        "method": "workspace/workspaceFolders",
+                        "params": {},
+                    }));
+                    continue;
+                }
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,

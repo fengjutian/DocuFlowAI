@@ -27,11 +27,128 @@
 //!   the editor asks for it and waits for the answer.
 
 use std::env;
+use std::path::{Path, PathBuf};
 
+use codeweaver_editor_core::Editor;
 use codeweaver_extension_host::protocol::ExtensionSpec;
 use codeweaver_extensions::Installed;
+use codeweaver_text::{Buffer, TextOffset};
+use serde_json::Value;
 
 pub use codeweaver_extension_host::{HostEvent, HostSession, LoadedExtension, Subject};
+
+/// The methods that make the editor **do** something, rather than answer.
+///
+/// The ones that only ask are answered by [`answer_of`]; the ones that
+/// change something are done by the window, because they touch the text of
+/// the file that is open or the files on the disk.
+pub fn is_a_change(method: &str) -> bool {
+    matches!(
+        method,
+        "editor/replaceSelection" | "editor/setSelection" | "workspace/writeFile"
+    )
+}
+
+/// The place of a caret, in the way a person says it: the line and the
+/// column, both counted from one.
+///
+/// The column counts **characters**, not bytes: a line of Chinese has one
+/// column per character, and the person who reads it does not know about
+/// bytes.
+pub fn offset_of(buffer: &Buffer, line: usize, column: usize) -> Result<TextOffset, String> {
+    let lines = buffer.line_count();
+    if line == 0 {
+        return Err("行号从 1 起算".to_owned());
+    }
+    if line > lines {
+        return Err(format!("这个文件只有 {lines} 行，没有第 {line} 行"));
+    }
+    let range = buffer.line_range(line - 1);
+    let text = buffer.line_text(line - 1);
+    let characters = text.chars().count();
+    if column == 0 {
+        return Err("列号从 1 起算".to_owned());
+    }
+    if column > characters + 1 {
+        return Err(format!(
+            "第 {line} 行只有 {characters} 个字，没有第 {column} 列"
+        ));
+    }
+    // The column is a place between the characters: the first column is
+    // before the first character, the last one is after the last.
+    let bytes: usize = text
+        .chars()
+        .take(column - 1)
+        .map(char::len_utf8)
+        .sum();
+    Ok(TextOffset(range.start.0 + bytes))
+}
+
+/// Replaces the selection of the file that is open with `text`.
+///
+/// The change is **one transaction**: the user undoes the whole thing with
+/// one undo. There is no selection? Then the text goes in at the caret.
+pub fn replace_selection(editor: &mut Editor, text: &str) -> Result<(), String> {
+    editor
+        .insert(text)
+        .map_err(|error| format!("文本写不进去：{error}"))
+}
+
+/// Moves the caret to the line and the column.
+pub fn set_selection(editor: &mut Editor, line: usize, column: usize) -> Result<(), String> {
+    let offset = offset_of(editor.buffer(), line, column)?;
+    editor.select_range(offset, offset);
+    Ok(())
+}
+
+/// What the editor can answer when the host asks.
+///
+/// The host asks the editor for the things the editor knows and the host
+/// cannot: the roots of the workspace, the text of a file, the file that is
+/// open now. This is what the editor has to answer with, and nothing else.
+pub struct Answers<'a> {
+    /// The roots of the workspace.
+    pub roots: &'a [PathBuf],
+    /// Reads a file: its text, or why it cannot be read.
+    pub read: &'a dyn Fn(&Path) -> Result<String, String>,
+    /// The file that is open now, with its text, when there is one.
+    pub active: Option<(&'a Path, &'a str)>,
+}
+
+/// The answer of the editor to a question of the host.
+///
+/// A question that cannot be answered is **refused with the reason**: a host
+/// that waits for ever is a host the person has to restart. A file that
+/// cannot be read is **not** an empty file — the extension has to be able to
+/// tell the two apart.
+pub fn answer_of(answers: &Answers<'_>, method: &str, params: &Value) -> Result<Value, String> {
+    match method {
+        "workspace/workspaceFolders" => {
+            let folders: Vec<String> = answers
+                .roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect();
+            Ok(serde_json::json!({ "folders": folders }))
+        }
+        "workspace/readFile" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let text = (answers.read)(Path::new(path))?;
+            Ok(serde_json::json!({ "path": path, "text": text }))
+        }
+        "editor/activeFile" => match answers.active {
+            Some((path, text)) => Ok(serde_json::json!({
+                "path": path.display().to_string(),
+                "text": text,
+            })),
+            None => Ok(Value::Null),
+        },
+        other => Err(format!("编辑器没有这个方法：{other}")),
+    }
+}
 
 /// One command an extension adds to the editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,5 +356,216 @@ mod tests {
     #[test]
     fn an_extension_that_is_not_there_has_nothing_to_load() {
         assert!(loaded_of(&[], "codeweaver.one").is_none());
+    }
+
+    /// The answers the editor has when the host asks.
+    fn answers<'a>(
+        roots: &'a [PathBuf],
+        read: &'a dyn Fn(&Path) -> Result<String, String>,
+        active: Option<(&'a Path, &'a str)>,
+    ) -> Answers<'a> {
+        Answers {
+            roots,
+            read,
+            active,
+        }
+    }
+
+    /// A file that is there, and a reader that knows it.
+    fn a_reader() -> impl Fn(&Path) -> Result<String, String> {
+        |path: &Path| {
+            if path.ends_with("notes.txt") {
+                Ok("the notes of the check\n".to_owned())
+            } else {
+                Err(format!("读不了 {}：没有这个文件", path.display()))
+            }
+        }
+    }
+
+    #[test]
+    fn the_roots_of_the_workspace_are_named_to_the_host() {
+        let roots = vec![PathBuf::from("C:/work/one"), PathBuf::from("C:/work/two")];
+        let read = a_reader();
+        let answer = answer_of(
+            &answers(&roots, &read, None),
+            "workspace/workspaceFolders",
+            &serde_json::json!({}),
+        )
+        .expect("the editor knows the roots");
+        let folders = answer["folders"].as_array().expect("the folders are there");
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0], "C:/work/one");
+        assert_eq!(folders[1], "C:/work/two");
+    }
+
+    #[test]
+    fn a_file_of_the_workspace_is_read_for_the_host() {
+        let roots: Vec<PathBuf> = Vec::new();
+        let read = a_reader();
+        let answer = answer_of(
+            &answers(&roots, &read, None),
+            "workspace/readFile",
+            &serde_json::json!({ "path": "C:/work/notes.txt" }),
+        )
+        .expect("the file is read");
+        assert_eq!(answer["path"], "C:/work/notes.txt");
+        assert_eq!(answer["text"], "the notes of the check\n");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_refused_and_not_made_empty() {
+        let roots: Vec<PathBuf> = Vec::new();
+        let read = a_reader();
+        let said = answer_of(
+            &answers(&roots, &read, None),
+            "workspace/readFile",
+            &serde_json::json!({ "path": "C:/work/nowhere.txt" }),
+        )
+        .expect_err("the file cannot be read");
+        assert!(said.contains("读不了"), "got {said}");
+    }
+
+    #[test]
+    fn the_file_that_is_open_now_is_named_to_the_host() {
+        let roots: Vec<PathBuf> = Vec::new();
+        let read = a_reader();
+        let path = Path::new("C:/work/notes.txt");
+        let answer = answer_of(
+            &answers(&roots, &read, Some((path, "what is on the screen"))),
+            "editor/activeFile",
+            &serde_json::json!({}),
+        )
+        .expect("the editor knows the file");
+        assert_eq!(answer["path"], "C:/work/notes.txt");
+        assert_eq!(answer["text"], "what is on the screen");
+    }
+
+    #[test]
+    fn no_file_is_open_and_the_host_is_told_so() {
+        let roots: Vec<PathBuf> = Vec::new();
+        let read = a_reader();
+        let answer = answer_of(
+            &answers(&roots, &read, None),
+            "editor/activeFile",
+            &serde_json::json!({}),
+        )
+        .expect("the editor answers");
+        assert!(
+            answer.is_null(),
+            "there is no file: it is null, not an empty text: {answer}"
+        );
+    }
+
+    #[test]
+    fn a_method_the_editor_does_not_have_is_refused() {
+        let roots: Vec<PathBuf> = Vec::new();
+        let read = a_reader();
+        let said = answer_of(
+            &answers(&roots, &read, None),
+            "workspace/writeFile",
+            &serde_json::json!({}),
+        )
+        .expect_err("the editor has no such method");
+        assert!(said.contains("没有这个方法"), "got {said}");
+    }
+
+    /// An editor with a text in it.
+    fn an_editor(text: &str) -> Editor {
+        Editor::new(text)
+    }
+
+    #[test]
+    fn the_methods_that_change_something_are_told_apart_from_the_ones_that_ask() {
+        assert!(is_a_change("editor/replaceSelection"));
+        assert!(is_a_change("editor/setSelection"));
+        assert!(is_a_change("workspace/writeFile"));
+        assert!(!is_a_change("workspace/readFile"));
+        assert!(!is_a_change("editor/activeFile"));
+        assert!(!is_a_change("workspace/workspaceFolders"));
+    }
+
+    #[test]
+    fn a_line_and_a_column_are_a_place_in_the_text() {
+        let editor = an_editor("first\nsecond\nthird\n");
+        let offset = offset_of(editor.buffer(), 2, 1).expect("the place is there");
+        assert_eq!(offset.0, 6, "the start of the second line");
+        let offset = offset_of(editor.buffer(), 2, 4).expect("the place is there");
+        assert_eq!(offset.0, 9, "after 'sec'");
+    }
+
+    #[test]
+    fn a_column_counts_characters_and_not_bytes() {
+        // A line of Chinese: every character is three bytes, and the column
+        // is the character, not the byte.
+        let editor = an_editor("中文中文\n");
+        let offset = offset_of(editor.buffer(), 1, 3).expect("the place is there");
+        assert_eq!(offset.0, 6, "the third character is at six bytes");
+    }
+
+    #[test]
+    fn the_last_column_of_a_line_is_after_its_last_character() {
+        let editor = an_editor("abc\n");
+        let offset = offset_of(editor.buffer(), 1, 4).expect("the place is there");
+        assert_eq!(offset.0, 3, "after the last character");
+    }
+
+    #[test]
+    fn a_line_that_is_not_there_is_named() {
+        // A file that ends with a newline has an empty last line, and the
+        // editor counts it: the line numbers on the left do the same.
+        let editor = an_editor("one\ntwo\n");
+        let said = offset_of(editor.buffer(), 9, 1).expect_err("there is no ninth line");
+        assert!(said.contains("第 9 行"), "got {said}");
+        assert!(said.contains("3 行"), "got {said}");
+    }
+
+    #[test]
+    fn a_column_that_is_not_there_is_named() {
+        let editor = an_editor("abc\n");
+        let said = offset_of(editor.buffer(), 1, 9).expect_err("there is no ninth column");
+        assert!(said.contains("第 9 列"), "got {said}");
+    }
+
+    #[test]
+    fn a_line_or_a_column_of_zero_is_refused() {
+        let editor = an_editor("abc\n");
+        assert!(offset_of(editor.buffer(), 0, 1).is_err(), "the lines start at one");
+        assert!(offset_of(editor.buffer(), 1, 0).is_err(), "the columns start at one");
+    }
+
+    #[test]
+    fn the_selection_is_replaced_and_one_undo_takes_it_back() {
+        let mut editor = an_editor("hello world\n");
+        editor.select_range(TextOffset(0), TextOffset(5));
+        replace_selection(&mut editor, "goodbye").expect("the text is replaced");
+        assert_eq!(editor.text(), "goodbye world\n");
+
+        // One undo takes the whole change back: it is one transaction.
+        editor.undo().expect("the undo works");
+        assert_eq!(editor.text(), "hello world\n");
+    }
+
+    #[test]
+    fn the_text_goes_in_at_the_caret_when_there_is_no_selection() {
+        let mut editor = an_editor("hello\n");
+        editor.select_range(TextOffset(5), TextOffset(5));
+        replace_selection(&mut editor, " world").expect("the text is put in");
+        assert_eq!(editor.text(), "hello world\n");
+    }
+
+    #[test]
+    fn the_caret_is_moved_to_the_line_and_the_column() {
+        let mut editor = an_editor("first\nsecond\nthird\n");
+        set_selection(&mut editor, 3, 2).expect("the caret moves");
+        // The third line starts at thirteen: "first\n" is six bytes and
+        // "second\n" is seven.
+        assert_eq!(editor.caret().0, 14, "the second character of the third line");
+    }
+
+    #[test]
+    fn the_caret_is_not_moved_when_the_place_is_not_there() {
+        let mut editor = an_editor("first\nsecond\n");
+        assert!(set_selection(&mut editor, 9, 1).is_err(), "there is no ninth line");
+        assert_eq!(editor.caret().0, 0, "the caret stayed where it was");
     }
 }

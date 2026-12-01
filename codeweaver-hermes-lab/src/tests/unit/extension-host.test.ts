@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ExtensionHost } from "../../extension-host/host.js";
-import type { HostOutcome, HostRequest } from "../../extension-host/host.js";
+import type { HostOutcome, HostQuestion, HostRequest } from "../../extension-host/host.js";
 
 /** A folder of an extension, with the program that is given. */
 function anExtension(program: string): string {
@@ -23,6 +23,18 @@ function result(outcome: HostOutcome): Record<string, unknown> {
   assert.equal(reply.error, undefined, `the host said no: ${JSON.stringify(reply.error)}`);
   assert.ok(reply.result !== undefined, "the host answered with nothing");
   return reply.result as Record<string, unknown>;
+}
+
+/** Waits for the question the host has for the editor. */
+async function waitForQuestion(host: ExtensionHost): Promise<HostQuestion> {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    const questions = host.takeOutgoing();
+    const question = questions[0];
+    if (question !== undefined) return question;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("the host asked nothing");
 }
 
 test("host: the handshake is answered", async () => {
@@ -131,4 +143,186 @@ test("host: a method that is not there is said so", async () => {
   const outcome = await host.handle(request("noSuchMethod", {}));
   assert.ok(outcome.reply.error !== undefined, "the host said no");
   assert.equal(outcome.reply.error?.code, -32601);
+});
+
+test("host: an extension can ask the editor for the roots of the workspace", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    const folders = await context.workspaceFolders();
+    return "folders: " + folders.join(",");
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  // The command waits for the answer of the editor: the host does not
+  // answer it by itself.
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "workspace/workspaceFolders");
+
+  host.resolve(question.id, { folders: ["C:/work"] });
+  const outcome = await running;
+  const said = result(outcome);
+  assert.equal(said["result"], "folders: C:/work");
+});
+
+test("host: an extension can ask the editor for the text of a file", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    const file = await context.readFile("C:/work/notes.txt");
+    return "text: " + file.text;
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "workspace/readFile");
+  assert.equal(question.params["path"], "C:/work/notes.txt");
+
+  host.resolve(question.id, { path: "C:/work/notes.txt", text: "the notes" });
+  const outcome = await running;
+  const said = result(outcome);
+  assert.equal(said["result"], "text: the notes");
+});
+
+test("host: a question the editor refuses says why to the extension", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    const file = await context.readFile("C:/work/nowhere.txt");
+    return "text: " + file.text;
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  host.refuse(question.id, "读不了 C:/work/nowhere.txt：没有这个文件");
+
+  const outcome = await running;
+  assert.ok(outcome.reply.error !== undefined, "the host said no");
+  assert.match(outcome.reply.error?.message ?? "", /读不了/);
+});
+
+test("host: the editor says when there is no file open", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    const file = await context.activeFile();
+    return file === null ? "no file" : "file: " + file.path;
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "editor/activeFile");
+
+  host.resolve(question.id, null);
+  const outcome = await running;
+  const said = result(outcome);
+  assert.equal(said["result"], "no file");
+});
+
+test("host: an extension can make the editor replace the selection", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.replaceSelection("new text");
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "editor/replaceSelection");
+  assert.equal(question.params["text"], "new text");
+
+  host.resolve(question.id, { ok: true });
+  const outcome = await running;
+  const said = result(outcome);
+  assert.equal(said["result"], "done");
+});
+
+test("host: an extension can make the editor move the caret", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.setSelection(3, 5);
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "editor/setSelection");
+  assert.equal(question.params["line"], 3);
+  assert.equal(question.params["column"], 5);
+
+  host.resolve(question.id, { ok: true });
+  const outcome = await running;
+  const said = result(outcome);
+  assert.equal(said["result"], "done");
+});
+
+test("host: an extension can make the editor write a file", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.writeFile("C:/work/a.txt", "the text");
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "workspace/writeFile");
+  assert.equal(question.params["path"], "C:/work/a.txt");
+  assert.equal(question.params["text"], "the text");
+
+  host.resolve(question.id, { ok: true });
+  const outcome = await running;
+  const said = result(outcome);
+  assert.equal(said["result"], "done");
+});
+
+test("host: a change the editor refuses says why to the extension", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.writeFile("C:/work/open.txt", "the text");
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  host.refuse(question.id, "C:/work/open.txt 正开着，请用编辑器改它");
+
+  const outcome = await running;
+  assert.ok(outcome.reply.error !== undefined, "the host said no");
+  assert.match(outcome.reply.error?.message ?? "", /正开着/);
 });

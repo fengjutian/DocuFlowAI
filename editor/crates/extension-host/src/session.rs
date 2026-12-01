@@ -18,6 +18,10 @@
 //!   host's business — only it knows which file to load — so the editor asks
 //!   for it and waits for the answer. A command that waits for an extension
 //!   that never comes is told why, instead of waiting for ever.
+//! * **The host may ask the editor something.** The conversation goes both
+//!   ways: the host asks for the roots of the workspace, for the text of a
+//!   file, and the editor answers — the answer carries the number of the
+//!   question, so that it finds its own question.
 //! * **A host that is gone is said out loud.** A program the editor started
 //!   is a program the editor is responsible for.
 //! * **A line that is not a message is not dropped.** A host that talks
@@ -78,6 +82,18 @@ pub enum HostEvent {
         result: Option<Value>,
         /// Why it did not work, when it did not.
         error: Option<String>,
+    },
+    /// A question of the host that the editor has to answer.
+    ///
+    /// The number is the one the question carries: the answer carries it
+    /// back, so that the host knows which question is answered.
+    Asked {
+        /// The number of the question.
+        id: u64,
+        /// What is asked.
+        method: String,
+        /// What is asked with.
+        params: Value,
     },
     /// The host said something that is not a message.
     Broken(String),
@@ -230,13 +246,14 @@ impl HostSession {
                     }
                 }
                 Ok(Message::Request(request)) => {
-                    // The host asks the editor something. The first version
-                    // does not answer: it is said, so that a host that waits
-                    // for ever is seen.
-                    events.push(HostEvent::Broken(format!(
-                        "宿主发来了请求 {}，第一版不回答",
-                        request.method
-                    )));
+                    // The host asks the editor something: the answer goes
+                    // back with the number of the question, so that the host
+                    // knows which question is answered.
+                    events.push(HostEvent::Asked {
+                        id: request.id,
+                        method: request.method,
+                        params: request.params,
+                    });
                 }
                 Err(error) => events.push(HostEvent::Broken(error)),
             }
@@ -286,5 +303,23 @@ impl HostSession {
     /// Asks the host to stop.
     pub fn shutdown(self) {
         self.client.shutdown();
+    }
+
+    /// Answers a question of the host.
+    ///
+    /// The number of the question is the number of the answer: the host may
+    /// have more than one question waiting at the same time, and the answer
+    /// has to find its own.
+    pub fn answer(&mut self, id: u64, result: Value) -> Result<(), String> {
+        self.client
+            .answer(id, result)
+            .map_err(|error| format!("答案发不出去：{error}"))
+    }
+
+    /// Answers a question of the host that cannot be answered.
+    pub fn refuse(&mut self, id: u64, code: i64, message: &str) -> Result<(), String> {
+        self.client
+            .refuse(id, code, message)
+            .map_err(|error| format!("回绝发不出去：{error}"))
     }
 }
