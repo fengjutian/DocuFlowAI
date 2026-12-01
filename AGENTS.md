@@ -4,9 +4,9 @@ CodeWeaver：一个自研原生编辑器（Rust + wgpu/winit）、一个 Agent �
 
 ## 仓库结构
 
-- `editor/` — 自研原生编辑器，Rust workspace（14 个 crate，产品版本 `0.9.0`）
-- `codeweaver-hermes-lab/` — Agent 运行时与 ACP 端点（TypeScript/Node，`0.9.0`）
-- `codeweaver-workspace/` — 控制台前端 + Tauri 外壳（React/Vite/Tauri，`0.9.0`）
+- `editor/` — 自研原生编辑器，Rust workspace（16 个 crate，产品版本 `0.10.0`）
+- `codeweaver-hermes-lab/` — Agent 运行时、ACP 端点与扩展宿主（TypeScript/Node，`0.10.0`）
+- `codeweaver-workspace/` — 控制台前端 + Tauri 外壳（React/Vite/Tauri，`0.10.0`）
 - `client/` — 上游研究基线（Zed，只读，不提交）
 - `doc/` — 版本文档与设计文档（进度文档、ADR、方案）
 - `scripts/` — 本地开发栈（`dev.py`、`check-runtime.py`）

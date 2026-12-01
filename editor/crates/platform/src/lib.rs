@@ -1011,7 +1011,7 @@ impl NativeApplication {
         match extension_host::HostSession::start(
             &program.program,
             &program.args,
-            &self.extensions,
+            &extension_host::specs_of(&self.extensions),
             env!("CARGO_PKG_VERSION"),
         ) {
             Ok(session) => {
@@ -2003,6 +2003,9 @@ impl NativeApplication {
             self.status = Some(format!("{now} {name}，但没有记住：{said}"));
             return;
         }
+        // An extension that is switched off takes its commands with it: the
+        // command table is what the panel shows.
+        self.refresh_extension_commands();
         self.status = Some(format!("{now} {name}"));
     }
 
@@ -7472,8 +7475,60 @@ impl NativeApplication {
             "agent.startTurn" => self.start_agent_turn(),
             "view.agentPanel" => self.toggle_agent_panel(),
             other => {
+                // A command of an extension is run by the host: it is not the
+                // editor that does it.
+                if self.run_an_extension_command(other) {
+                    return true;
+                }
                 self.status = Some(format!("命令 {other} 还不知道怎么跑"));
                 return false;
+            }
+        }
+        true
+    }
+
+    /// Runs a command that belongs to an extension.
+    ///
+    /// Returns whether the command was one of the extensions: a command that
+    /// belongs to nobody else is not run here.
+    ///
+    /// Everything that can go wrong is **said out loud**: the extension has
+    /// no program, the host is not there, the host says no. A command that
+    /// is pressed and nothing happens is the one thing that must not be.
+    fn run_an_extension_command(&mut self, id: &str) -> bool {
+        let Some(command) = self
+            .extension_commands
+            .iter()
+            .find(|command| command.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        if !command.runnable {
+            self.status = Some(format!(
+                "扩展 {} 没有程序，命令 {} 跑不了",
+                command.extension, command.id
+            ));
+            return true;
+        }
+        let Some(session) = self.extension_host.as_mut() else {
+            let reason = self
+                .extension_host_problem
+                .clone()
+                .unwrap_or_else(|| "没有指定扩展宿主".to_owned());
+            self.status = Some(format!("扩展宿主没有起来，命令 {} 跑不了：{reason}", command.id));
+            return true;
+        };
+        let Some(extension) = extension_host::loaded_of(&self.extensions, &command.extension_id) else {
+            self.status = Some(format!("扩展 {} 不见了，命令 {} 跑不了", command.extension, command.id));
+            return true;
+        };
+        match session.run_command(&command.id, &extension) {
+            Ok(()) => {
+                self.status = Some(format!("扩展 {} 正在跑 {}", command.extension, command.title));
+            }
+            Err(said) => {
+                self.status = Some(said);
             }
         }
         true
@@ -8159,6 +8214,78 @@ impl NativeApplication {
         }
         arrived
     }
+
+    /// Collects what the host of the extensions said.
+    ///
+    /// The host talks on a thread of its own, so the window has to wake up
+    /// from time to time to hear what it said. A message for the person
+    /// goes to the status bar, a line of the host's log goes to the log of
+    /// the run.
+    fn pump_extension_host(&mut self) -> bool {
+        let events = match self.extension_host.as_mut() {
+            Some(session) => session.pump(),
+            None => return false,
+        };
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for event in events {
+            match event {
+                extension_host::HostEvent::Message(text) => {
+                    self.status = Some(text);
+                    changed = true;
+                }
+                extension_host::HostEvent::Log(text) => {
+                    self.note(&text);
+                    changed = true;
+                }
+                extension_host::HostEvent::Answer {
+                    subject,
+                    result,
+                    error,
+                } => {
+                    let said = match (&subject, error) {
+                        (extension_host::Subject::Handshake, Some(error)) => {
+                            format!("扩展宿主握手失败：{error}")
+                        }
+                        (extension_host::Subject::Handshake, None) => {
+                            "扩展宿主握手成功".to_owned()
+                        }
+                        (extension_host::Subject::Activate(id), Some(error)) => {
+                            format!("扩展 {id} 没有加载起来：{error}")
+                        }
+                        (extension_host::Subject::Activate(id), None) => {
+                            format!("扩展 {id} 加载好了")
+                        }
+                        (extension_host::Subject::Command(command), Some(error)) => {
+                            format!("扩展命令 {command} 跑失败了：{error}")
+                        }
+                        (extension_host::Subject::Command(command), None) => {
+                            format!("扩展命令 {command} 跑完了")
+                        }
+                    };
+                    self.note(&said);
+                    if let Some(result) = result {
+                        self.note(&format!("扩展宿主答：{result}"));
+                    }
+                    self.status = Some(said);
+                    changed = true;
+                }
+                extension_host::HostEvent::Broken(text) => {
+                    self.note(&format!("扩展宿主说了不是消息的话：{text}"));
+                    self.status = Some(format!("扩展宿主说了不是消息的话：{text}"));
+                    changed = true;
+                }
+                extension_host::HostEvent::Gone => {
+                    self.status = Some("扩展宿主退出了".to_owned());
+                    self.note("扩展宿主退出了");
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
 }
 
 impl ApplicationHandler for NativeApplication {
@@ -8205,6 +8332,13 @@ impl ApplicationHandler for NativeApplication {
         }
         // The index of the symbols is built on a thread of its own too.
         if self.pump_symbol_panel()
+            && let Some(window) = self.window.as_ref()
+        {
+            window.request_redraw();
+        }
+        // The host of the extensions is a program of its own, so the window
+        // has to wake up to hear what it said.
+        if self.pump_extension_host()
             && let Some(window) = self.window.as_ref()
         {
             window.request_redraw();
@@ -15675,6 +15809,134 @@ mod tests {
             "the reason is in the row: {}",
             rows[0].detail
         );
+    }
+
+    /// A project with one extension that brings a command.
+    ///
+    /// The extension has a program when `with_main` is asked for: an
+    /// extension without a program has commands that cannot run.
+    fn a_project_with_an_extension_that_has_commands(
+        name: &str,
+        with_main: bool,
+    ) -> PathBuf {
+        let directory = scratch_dir(name);
+        let extension = extensions::project_folder(&directory).join("one");
+        fs::create_dir_all(&extension).expect("the folder is made");
+        let main = if with_main {
+            r#""main": "./main.js","#
+        } else {
+            ""
+        };
+        fs::write(
+            extension.join("extension.json"),
+            format!(
+                r#"{{ "name": "one", "displayName": "One", "version": "1.0.0",
+                     "engines": {{ "codeweaver": ">=0.10.0" }},{main}
+                     "contributes": {{ "commands": [
+                        {{ "command": "one.go", "title": "跑 One" }}
+                     ] }} }}"#
+            ),
+        )
+        .expect("the manifest is written");
+        directory
+    }
+
+    #[test]
+    fn the_command_of_an_extension_is_in_the_command_table() {
+        let directory = a_project_with_an_extension_that_has_commands("extension-command", true);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+
+        let command = app
+            .commands
+            .get("one.go")
+            .expect("the command of the extension is in the table");
+        assert_eq!(command.title, "跑 One");
+        assert_eq!(command.category, "One", "the group is the name of the extension");
+    }
+
+    #[test]
+    fn the_command_of_an_extension_is_in_the_panel() {
+        let directory = a_project_with_an_extension_that_has_commands("extension-panel", true);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+
+        app.open_palette();
+        let palette = app.palette.as_ref().expect("the panel is open");
+        let found = palette
+            .rows()
+            .into_iter()
+            .find(|row| row.command.id == "one.go")
+            .expect("the command of the extension is in the panel");
+        assert_eq!(found.command.category, "One");
+    }
+
+    #[test]
+    fn an_extension_that_is_switched_off_takes_its_command_with_it() {
+        let directory = a_project_with_an_extension_that_has_commands("extension-switch-off", true);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+        assert!(app.commands.get("one.go").is_some(), "the command is there");
+
+        app.toggle_extension("one");
+        assert!(
+            app.commands.get("one.go").is_none(),
+            "the command of an extension that is off is gone"
+        );
+        assert!(app.extension_commands.is_empty());
+    }
+
+    #[test]
+    fn the_command_of_an_extension_without_a_program_says_that_it_cannot_run() {
+        let directory = a_project_with_an_extension_that_has_commands("extension-no-main", false);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+
+        assert!(app.run_named_command("one.go"));
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("没有程序"), "got {status}");
+    }
+
+    #[test]
+    fn the_command_of_an_extension_without_a_host_says_that_there_is_none() {
+        let directory = a_project_with_an_extension_that_has_commands("extension-no-host", true);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+        assert!(app.extension_host.is_none(), "there is no host");
+
+        assert!(app.run_named_command("one.go"));
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("扩展宿主没有起来"), "got {status}");
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_started_says_why() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.set_extension_host(extension_host::HostProgram {
+            program: "this-program-is-not-there-at-all".to_owned(),
+            args: Vec::new(),
+        });
+        app.start_extension_host();
+
+        assert!(app.extension_host.is_none(), "there is no host");
+        let problem = app
+            .extension_host_problem
+            .clone()
+            .expect("the editor says why");
+        assert!(problem.contains("扩展宿主起不来"), "got {problem}");
+    }
+
+    #[test]
+    fn a_command_that_belongs_to_nobody_is_not_run_by_the_host() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        assert!(!app.run_named_command("nothing.likes.this"));
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("nothing.likes.this"), "got {status}");
     }
 
     #[test]

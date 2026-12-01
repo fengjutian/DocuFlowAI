@@ -4,14 +4,16 @@ use std::path::PathBuf;
 use anyhow::Result;
 use codeweaver_dap::AdapterConfig;
 use codeweaver_lsp::ServerConfig;
-use codeweaver_platform::{dev_log_path, HighlightPolicy, NativeApplication};
+use codeweaver_platform::{dev_log_path, extension_host::HostProgram, HighlightPolicy, NativeApplication};
 
 /// CodeWeaver's editor.
 ///
 /// ```text
 /// codeweaver-editor [file] [--find <text>] [--lsp <program>] [--complete]
 ///                    [--highlight-limit <bytes>] [--highlight-lines <lines>]
-///                    [--dap <program>] [--dap-arg <arg>] [--dev]
+///                    [--dap <program>] [--dap-arg <arg>]
+///                    [--extension-host <program>] [--extension-host-arg <arg>]
+///                    [--dev]
 /// ```
 ///
 /// With a path, the file is opened into the buffer; without one, the editor
@@ -23,6 +25,12 @@ use codeweaver_platform::{dev_log_path, HighlightPolicy, NativeApplication};
 ///
 /// With `--dap`, the debug adapter is the program that is named: `F5` starts
 /// a debug session with it, and `--dap-arg` says one of its arguments.
+///
+/// With `--extension-host`, the host of the extensions is the program that is
+/// named: the editor starts it, tells it which extensions are on, and asks
+/// it to run their commands. `--extension-host-arg` says one of its
+/// arguments. Without it, the host is taken from the environment
+/// (`CODEWEAVER_EXTENSION_HOST`).
 ///
 /// With `--highlight-limit` and `--highlight-lines`, the sizes at which the
 /// editor stops colouring a file are set. A file that is over the limit is
@@ -49,6 +57,12 @@ fn main() -> Result<()> {
     }
     if let Some(program) = options.adapter.clone() {
         application.set_debug_adapter(AdapterConfig::new(program, options.adapter_args.clone()));
+    }
+    if let Some(program) = options.host.clone() {
+        application.set_extension_host(HostProgram {
+            program,
+            args: options.host_args.clone(),
+        });
     }
     if options.limit_bytes.is_some() || options.limit_lines.is_some() {
         let mut policy = HighlightPolicy::default();
@@ -82,6 +96,10 @@ struct Options {
     adapter: Option<String>,
     /// The arguments of the debug adapter.
     adapter_args: Vec<String>,
+    /// The host of the extensions, when one is named.
+    host: Option<String>,
+    /// The arguments of the host of the extensions.
+    host_args: Vec<String>,
     /// Whether the editor asks the language server what could come next.
     complete: bool,
     /// Whether the editor is in development mode.
@@ -116,6 +134,14 @@ impl Options {
                 "--dap-arg" => {
                     if let Some(value) = args.next().and_then(|value| value.into_string().ok()) {
                         options.adapter_args.push(value);
+                    }
+                }
+                "--extension-host" => {
+                    options.host = args.next().and_then(|value| value.into_string().ok());
+                }
+                "--extension-host-arg" => {
+                    if let Some(value) = args.next().and_then(|value| value.into_string().ok()) {
+                        options.host_args.push(value);
                     }
                 }
                 "--complete" => options.complete = true,
@@ -212,6 +238,18 @@ mod tests {
         let options = parse(&["--dap", "fake.py", "--dap-arg", "--one"]);
         assert_eq!(options.adapter.as_deref(), Some("fake.py"));
         assert_eq!(options.adapter_args, vec!["--one".to_owned()]);
+    }
+
+    #[test]
+    fn the_host_of_the_extensions_and_its_arguments_are_named() {
+        let options = parse(&[
+            "--extension-host",
+            "node",
+            "--extension-host-arg",
+            "host.mjs",
+        ]);
+        assert_eq!(options.host.as_deref(), Some("node"));
+        assert_eq!(options.host_args, vec!["host.mjs".to_owned()]);
     }
 
     #[test]

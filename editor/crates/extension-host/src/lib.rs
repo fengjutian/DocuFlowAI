@@ -18,7 +18,10 @@
 //! language a host happens to be written in.
 
 mod client;
+pub mod fake;
 pub mod protocol;
+mod session;
 
 pub use client::{Client, HostError};
 pub use protocol::{Message, Notification, Request, Response, RpcError};
+pub use session::{HostEvent, HostSession, LoadedExtension, Subject};
