@@ -13,6 +13,7 @@ mod developer;
 mod devlog;
 mod diff_review;
 pub mod editor_view;
+mod extension_box;
 pub mod extension_host;
 pub mod file_icons;
 pub mod find;
@@ -82,6 +83,7 @@ use devlog::DevLog;
 use editor_view::{
     BodyOverlay, EditorView, FindOverlay, MarkSeverity, RendererMeasurer,
 };
+use extension_box::ExtensionBox;
 use activity_bar::{Activity, Badges, SideBar};
 use find::{FindBar, FindField};
 use git::{GitAsking, GitBox, GitPanel, GitStatus, GitView};
@@ -290,6 +292,12 @@ pub struct NativeApplication {
     /// switches one off: the folders of the extensions do not change under
     /// the editor's feet.
     extensions: Vec<extensions::Installed>,
+    /// The folder the extensions of the user live in, when it is named.
+    ///
+    /// It is the folder of the user unless a caller names another one: the
+    /// checks of this crate write in a folder of their own, and they must not
+    /// touch the extensions of the person who runs them.
+    extension_folder: Option<PathBuf>,
     /// Which extensions are switched off, and whether that is remembered.
     ///
     /// The file may be missing, which means every extension is on; a file
@@ -318,6 +326,15 @@ pub struct NativeApplication {
     /// The list is what the panel shows and what the command route reads:
     /// a command that belongs to an extension is run by the host.
     extension_commands: Vec<extension_host::ExtensionCommand>,
+    /// The box that asks for the folder of the extension to install.
+    ///
+    /// The path is a text, so the box is the one that asks for a name.
+    extension_box: Option<RenameBox>,
+    /// The box that asks which extension is taken away.
+    ///
+    /// It is a list of the extensions that are installed, and the picked one
+    /// is the one that goes.
+    extension_pick_box: Option<ExtensionBox>,
     /// The box that asks for the path of the folder to add to the workspace.
     ///
     /// The path is a text, so the box is the one that asks for a name.
@@ -840,6 +857,7 @@ impl NativeApplication {
             tree,
             open_workspace: None,
             extensions: Vec::new(),
+            extension_folder: None,
             extension_store: extensions::Store::default(),
             extension_store_path: None,
             extension_errors: Vec::new(),
@@ -847,6 +865,8 @@ impl NativeApplication {
             extension_host_program: extension_host::HostProgram::from_env(),
             extension_host_problem: None,
             extension_commands: Vec::new(),
+            extension_box: None,
+            extension_pick_box: None,
             add_folder_box: None,
             remove_root_box: None,
             detector,
@@ -1914,13 +1934,22 @@ impl NativeApplication {
     /// the disk sixty times a second.
     fn load_extensions(&mut self) {
         let mut folders = Vec::new();
-        if let Some(user) = extensions::user_folder() {
+        if let Some(user) = self.the_extension_folder() {
             folders.push(user);
         }
         if let Some(root) = self.the_root_of_the_project() {
             folders.push(extensions::project_folder(&root));
         }
         self.load_extensions_from(folders);
+    }
+
+    /// The folder the extensions of the user live in.
+    ///
+    /// It is the folder of the user, unless a caller names another one: the
+    /// checks of this crate write in a folder of their own, and they must not
+    /// touch the extensions of the person who runs them.
+    fn the_extension_folder(&self) -> Option<PathBuf> {
+        self.extension_folder.clone().or_else(extensions::user_folder)
     }
 
     /// Reads the extensions of the folders that are given.
@@ -2014,10 +2043,242 @@ impl NativeApplication {
         if let Some(root) = self.the_root_of_the_project() {
             return extensions::project_folder(&root).display().to_string();
         }
-        match extensions::user_folder() {
+        match self.the_extension_folder() {
             Some(folder) => folder.display().to_string(),
             None => "把扩展放进 ~/.config/CodeWeaver/extensions".to_owned(),
         }
+    }
+
+    /// Asks for the folder of the extension to install.
+    ///
+    /// The path is a text, so the box is the one that asks for a name. The
+    /// panels that take every key give up their place: a box nobody can see
+    /// is a box nobody can use.
+    fn open_the_install_extension_box(&mut self) {
+        self.git = None;
+        self.search = None;
+        self.extension_box = Some(RenameBox::message("扩展文件夹路径"));
+        self.status = Some(
+            "写扩展的文件夹路径（里面有 extension.json），回车确认，Esc 取消".to_owned(),
+        );
+    }
+
+    /// Installs the extension in the folder that was named.
+    ///
+    /// Returns whether it was installed: one that is not installed is **said
+    /// out loud**, and the box stays open so that the path can be written
+    /// again.
+    fn install_the_extension(&mut self, path: &str) -> bool {
+        let Some(folder) = self.the_extension_folder() else {
+            self.status = Some("找不到你的扩展目录，装不了扩展".to_owned());
+            return false;
+        };
+        let source = PathBuf::from(path);
+        match extension_host::install_into(&source, &folder, &self.extensions) {
+            Ok(installed) => {
+                let id = installed.manifest.id();
+                let place = installed.folder.display().to_string();
+                // The host is told which extensions there are when it starts,
+                // so the new one is only known to it after a restart.
+                self.reload_the_extensions();
+                self.status = Some(format!(
+                    "扩展 {id} 装好了：{place}{}",
+                    self.extension_host_note()
+                ));
+                true
+            }
+            Err(said) => {
+                self.status = Some(said);
+                false
+            }
+        }
+    }
+
+    /// Asks which extension is taken away.
+    ///
+    /// The extensions that are installed are listed and one of them is picked.
+    fn open_the_uninstall_extension_box(&mut self) {
+        if self.extensions.is_empty() {
+            self.status = Some("没有装扩展，没什么可卸的".to_owned());
+            return;
+        }
+        let folder = self.the_extension_folder();
+        let items = extension_host::removable_of(&self.extensions, folder.as_deref());
+        self.git = None;
+        self.search = None;
+        self.extension_pick_box = Some(ExtensionBox::new(items));
+        self.status = Some("挑一个要卸的扩展，回车确认，Esc 取消".to_owned());
+    }
+
+    /// Takes an extension away.
+    fn remove_the_extension(&mut self, id: &str) {
+        let Some(index) = self
+            .extensions
+            .iter()
+            .position(|one| one.manifest.id() == id)
+        else {
+            self.status = Some(format!("没有叫 {id} 的扩展"));
+            return;
+        };
+        let installed = self.extensions[index].clone();
+        let Some(folder) = self.the_extension_folder() else {
+            self.status = Some("找不到你的扩展目录，卸不了扩展".to_owned());
+            return;
+        };
+        match extension_host::remove_from(&installed, &folder) {
+            Ok(()) => {
+                let place = installed.folder.display().to_string();
+                self.reload_the_extensions();
+                self.status = Some(format!(
+                    "扩展 {id} 卸掉了：{place}{}",
+                    self.extension_host_note()
+                ));
+            }
+            Err(said) => self.status = Some(said),
+        }
+    }
+
+    /// Reads the extensions again, hangs their commands on the command table,
+    /// and starts the host again.
+    ///
+    /// The host is told which extensions there are when it is started, so a
+    /// host that is not started again does not know about the extension that
+    /// was just installed.
+    fn reload_the_extensions(&mut self) {
+        self.load_extensions();
+        self.restart_the_extension_host();
+    }
+
+    /// Starts the host of the extensions again.
+    ///
+    /// The host that is running is shut down first: two hosts at once would
+    /// both load the extensions, and only one of them would be the one the
+    /// commands are sent to.
+    fn restart_the_extension_host(&mut self) {
+        if let Some(session) = self.extension_host.take() {
+            session.shutdown();
+        }
+        self.extension_host_problem = None;
+        self.start_extension_host();
+    }
+
+    /// What to say about the host of the extensions.
+    ///
+    /// A host that could not be started is said out loud: a command of an
+    /// extension that has nobody to run it must not be a command that does
+    /// nothing.
+    fn extension_host_note(&self) -> String {
+        if let Some(problem) = self.extension_host_problem.as_ref() {
+            return format!("；{problem}");
+        }
+        if self.extension_host.is_some() {
+            return "；宿主重启了".to_owned();
+        }
+        "；没有宿主，扩展的命令跑不了".to_owned()
+    }
+
+    /// Gives a key to the boxes that change the extensions.
+    ///
+    /// While one of them is open it takes every key: a path that is typed
+    /// into the document is not a path, and an extension that is picked out of
+    /// the document is not an extension.
+    fn handle_extension_box_key<T: AsRef<str>>(
+        &mut self,
+        key: &Key<T>,
+        text: Option<&str>,
+    ) -> bool {
+        if self.extension_box.is_some() {
+            return self.handle_install_extension_box_key(key, text);
+        }
+        if self.extension_pick_box.is_some() {
+            return self.handle_uninstall_extension_box_key(key);
+        }
+        false
+    }
+
+    /// Gives a key to the box that asks for the folder of an extension.
+    fn handle_install_extension_box_key<T: AsRef<str>>(
+        &mut self,
+        key: &Key<T>,
+        text: Option<&str>,
+    ) -> bool {
+        let Some(mut box_) = self.extension_box.take() else {
+            return false;
+        };
+        // Whether the box stays open.
+        let mut keep = true;
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.status = Some("算了，没有装扩展".to_owned());
+                keep = false;
+            }
+            Key::Named(NamedKey::Enter) => {
+                let path = box_.text().trim().to_owned();
+                if path.is_empty() {
+                    self.status = Some("要写扩展的文件夹路径".to_owned());
+                } else if self.install_the_extension(&path) {
+                    keep = false;
+                }
+            }
+            _ => {
+                box_.handle_key(key, text, self.modifiers.control_key());
+            }
+        }
+        if keep {
+            self.extension_box = Some(box_);
+        }
+        true
+    }
+
+    /// Gives a key to the box that asks which extension is taken away.
+    fn handle_uninstall_extension_box_key<T: AsRef<str>>(&mut self, key: &Key<T>) -> bool {
+        let Some(mut box_) = self.extension_pick_box.take() else {
+            return false;
+        };
+        // Whether the box stays open.
+        let mut keep = true;
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                self.status = Some("算了，没有卸扩展".to_owned());
+                keep = false;
+            }
+            Key::Named(NamedKey::ArrowDown) => box_.select_next(),
+            Key::Named(NamedKey::ArrowUp) => box_.select_previous(),
+            Key::Named(NamedKey::Enter) => {
+                let Some(item) = box_.selected_item().cloned() else {
+                    self.status = Some("没有扩展可以卸".to_owned());
+                    return true;
+                };
+                if !item.removable {
+                    // An extension of the project is the person's own source:
+                    // it is not deleted here, and the way to stop it is named.
+                    self.status = Some(format!(
+                        "扩展 {} 在 {}，那是工程里的扩展，删了会动了你的源码；把它关掉就行",
+                        item.name,
+                        item.folder.display()
+                    ));
+                    return true;
+                }
+                if box_.said_again() {
+                    keep = false;
+                    self.remove_the_extension(&item.id);
+                } else {
+                    // Taking something away is not like switching it off: the
+                    // box says it again before it does anything.
+                    box_.say_it_again();
+                    self.status = Some(format!(
+                        "要删掉 {}（{}），回车就是删了，Esc 算了",
+                        item.name,
+                        item.folder.display()
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if keep {
+            self.extension_pick_box = Some(box_);
+        }
+        true
     }
 
     /// The folder the project is in: the first root of the tree of files, or
@@ -5764,6 +6025,8 @@ impl NativeApplication {
             || self.git_box.is_some()
             || self.add_folder_box.is_some()
             || self.remove_root_box.is_some()
+            || self.extension_box.is_some()
+            || self.extension_pick_box.is_some()
     }
 
     /// Handles the keys of the panel of the changes.
@@ -7466,6 +7729,13 @@ impl NativeApplication {
             "git.fetch" => self.fetch_from_the_command(),
             "git.pull" => self.update_from_the_command(),
             "git.push" => self.ask_to_push_from_the_command(),
+            "extension.install" => self.open_the_install_extension_box(),
+            "extension.uninstall" => self.open_the_uninstall_extension_box(),
+            "extension.reload" => {
+                self.reload_the_extensions();
+                let count = self.extensions.len();
+                self.status = Some(format!("扩展重载了：{count} 个{}", self.extension_host_note()));
+            }
             "debug.toggleBreakpoint" => self.toggle_breakpoint(),
             "debug.start" => self.start_debug_session(),
             "debug.stop" => self.stop_debug_session(),
@@ -8534,6 +8804,8 @@ impl ApplicationHandler for NativeApplication {
                             find.type_text(&self.panes[front_tab(&self.groups)].editor, &text);
                         } else if let Some(rename) = self.rename_box.as_mut() {
                             rename.type_text(&text);
+                        } else if let Some(extension) = self.extension_box.as_mut() {
+                            extension.type_text(&text);
                         } else if let Some(commit) = self.commit_box.as_mut() {
                             commit.type_text(&text);
                         } else if let Some(command) = self.command_box.as_mut() {
@@ -8651,6 +8923,13 @@ impl ApplicationHandler for NativeApplication {
                 // key while they are open: a path that is typed into the
                 // document is not a path.
                 if self.handle_workspace_box_key(&event.logical_key.as_ref(), event.text.as_deref()) {
+                    window.request_redraw();
+                    return;
+                }
+                // The boxes that change the extensions take every key as well:
+                // a path that is typed into the document is not a path, and an
+                // extension that is picked out of the document is not one.
+                if self.handle_extension_box_key(&event.logical_key.as_ref(), event.text.as_deref()) {
                     window.request_redraw();
                     return;
                 }
@@ -9050,6 +9329,8 @@ impl ApplicationHandler for NativeApplication {
                         expression: self.debug_expression.as_ref().map(|box_| box_.field()),
                         add_folder: self.add_folder_box.as_ref(),
                         remove_root: self.remove_root_box.as_ref(),
+                        extension_box: self.extension_box.as_ref(),
+                        extension_pick: self.extension_pick_box.as_ref(),
                         search: self.search.as_ref(),
             symbol_panel: self.symbol_panel.as_ref(),
                         palette: self.palette.as_ref(),
@@ -9247,6 +9528,13 @@ struct Chrome<'a> {
     /// It is a list of the roots of the workspace, and the one that is picked
     /// is the one that goes.
     remove_root: Option<&'a RootBox>,
+    /// The box that asks for the folder of the extension to install.
+    extension_box: Option<&'a RenameBox>,
+    /// The box that asks which extension is taken away.
+    ///
+    /// It is a list of the extensions that are installed, and the picked one
+    /// is the one that goes.
+    extension_pick: Option<&'a ExtensionBox>,
     /// The panel that finds text in the files, when it is open.
     search: Option<&'a SearchPanel>,
     /// The panel that lists the symbols of the project, when it is open.
@@ -9785,7 +10073,8 @@ fn build_scene(
             .or(chrome.breakpoint_box)
             .or(chrome.expression)
             .or(chrome.git_box.map(|box_| &box_.input))
-            .or(chrome.add_folder),
+            .or(chrome.add_folder)
+            .or(chrome.extension_box),
         &mut ui_measurer,
     );
 
@@ -9793,6 +10082,11 @@ fn build_scene(
     // the body as well: it is a list of the roots, and the picked one is the
     // one that goes.
     push_root_box(&mut scene, size, body, chrome.remove_root, &mut ui_measurer);
+
+    // The box that asks which extension is taken away floats over the body as
+    // well: it is a list of the extensions, and the picked one is the one
+    // that goes.
+    push_extension_box(&mut scene, size, body, chrome.extension_pick, &mut ui_measurer);
 
     // The panel that lists the symbols floats over the body as well.
     if let Some(panel) = chrome.symbol_panel {
@@ -10411,6 +10705,128 @@ fn root_box_rect(body: Rect, rows: usize) -> Rect {
     let width = 380.0f32.min(body.size.width.max(1.0));
     let height = 40.0 + rows as f32 * ROOT_ROW_HEIGHT;
     Rect::new(body.origin.x + 8.0, body.origin.y + 8.0, width, height)
+}
+
+/// The height of one row of the list of the extensions.
+const EXTENSION_ROW_HEIGHT: f32 = 30.0;
+
+/// The place of the box that asks which extension is taken away.
+///
+/// The box sits in the top left corner of the body, the way the other boxes
+/// do: it is in the way of nothing.
+fn extension_box_rect(body: Rect, rows: usize) -> Rect {
+    let width = 460.0f32.min(body.size.width.max(1.0));
+    let height = 40.0 + rows as f32 * EXTENSION_ROW_HEIGHT;
+    Rect::new(body.origin.x + 8.0, body.origin.y + 8.0, width, height)
+}
+
+/// Draws the box that asks which extension is taken away.
+///
+/// The extensions that are installed are listed, and the one that is picked is
+/// the one that goes. The version and the place of each one are written under
+/// its name, and an extension of the project is marked: it is not taken away.
+fn push_extension_box(
+    scene: &mut FrameScene,
+    size: Size,
+    body: Rect,
+    box_: Option<&ExtensionBox>,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let Some(box_) = box_ else {
+        return;
+    };
+    let viewport = Rect::new(0.0, 0.0, size.width, size.height);
+    let items = box_.items();
+    let rect = extension_box_rect(body, items.len());
+
+    scene.push_quad(rect, Color::rgb(0.10, 0.12, 0.16), viewport);
+    scene.push_quad(
+        Rect::new(rect.origin.x, rect.origin.y, rect.size.width, 1.0),
+        Color::rgb(0.30, 0.58, 0.96),
+        viewport,
+    );
+
+    // The question, in a quieter colour.
+    let label = "卸掉哪个扩展？";
+    let label_width = measurer.measure(label, 13.0).width;
+    scene.push_text(
+        label.to_owned(),
+        Rect::new(
+            rect.origin.x + 12.0,
+            rect.origin.y + 11.0,
+            label_width + 4.0,
+            20.0,
+        ),
+        TextStyle {
+            clip: viewport,
+            color: Color::rgb(0.55, 0.60, 0.68),
+            font_size: 13.0,
+            line_height: 20.0,
+            family: TextFamily::SansSerif,
+        },
+    );
+
+    for (index, item) in items.iter().enumerate() {
+        let y = rect.origin.y + 38.0 + index as f32 * EXTENSION_ROW_HEIGHT;
+        // The one that is picked has a colour of its own: which extension goes
+        // is something a person has to see.
+        if index == box_.selected() {
+            scene.push_quad(
+                Rect::new(
+                    rect.origin.x + 4.0,
+                    y,
+                    (rect.size.width - 8.0).max(1.0),
+                    EXTENSION_ROW_HEIGHT,
+                ),
+                Color::rgb(0.18, 0.30, 0.52),
+                viewport,
+            );
+        }
+        scene.push_text(
+            item.name.clone(),
+            Rect::new(
+                rect.origin.x + 12.0,
+                y + 1.0,
+                rect.size.width - 24.0,
+                18.0,
+            ),
+            TextStyle {
+                clip: viewport,
+                color: Color::rgb(0.86, 0.89, 0.94),
+                font_size: 13.0,
+                line_height: 18.0,
+                family: TextFamily::SansSerif,
+            },
+        );
+        // The version, and whether this one may be taken away. An extension
+        // of the project stays: that is said here, not only when it is
+        // pressed.
+        let detail = if item.removable {
+            format!("{} · 卸得掉", item.version)
+        } else {
+            format!("{} · 工程里的，卸不掉", item.version)
+        };
+        scene.push_text(
+            detail,
+            Rect::new(
+                rect.origin.x + 12.0,
+                y + 17.0,
+                rect.size.width - 24.0,
+                14.0,
+            ),
+            TextStyle {
+                clip: viewport,
+                color: if item.removable {
+                    Color::rgb(0.45, 0.49, 0.57)
+                } else {
+                    Color::rgb(0.80, 0.60, 0.35)
+                },
+                font_size: 11.0,
+                line_height: 14.0,
+                family: TextFamily::SansSerif,
+            },
+        );
+    }
 }
 
 /// Draws the box that asks which folder of the workspace is taken out.
@@ -16201,6 +16617,285 @@ mod tests {
         assert!(app.run_the_command_of_the_key(&character("m")));
         let layout = app.window_layout(Size::new(1280.0, 800.0));
         assert_eq!(layout.agent_panel.size.width, 0.0, "the panel is closed again");
+    }
+
+    // ---- DF-1004: the extensions are installed, taken away, and read again.
+
+    /// An extension in a folder of its own, ready to be installed.
+    ///
+    /// It brings a command, so that the command table can be looked at after
+    /// it is installed.
+    fn an_extension_to_install(name: &str) -> PathBuf {
+        let directory = scratch_dir(&format!("extension-to-install-{name}"));
+        let folder = directory.join("source").join(name);
+        fs::create_dir_all(&folder).expect("the folder is made");
+        fs::write(
+            folder.join("extension.json"),
+            format!(
+                r#"{{ "name": "{name}", "displayName": "{name}", "version": "1.0.0",
+                     "engines": {{ "codeweaver": ">=0.10.0" }}, "main": "./main.js",
+                     "contributes": {{ "commands": [
+                        {{ "command": "{name}.go", "title": "跑 {name}" }}
+                     ] }} }}"#
+            ),
+        )
+        .expect("the manifest is written");
+        folder
+    }
+
+    /// An editor whose extensions live in a folder of their own.
+    ///
+    /// The folder of the user is not touched: the checks of this crate write
+    /// in a folder of their own.
+    fn an_editor_with_its_own_extension_folder(name: &str) -> (NativeApplication, PathBuf) {
+        let directory = scratch_dir(name);
+        let folder = directory.join("extensions");
+        fs::create_dir_all(&folder).expect("the folder is made");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_folder = Some(folder.clone());
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![folder.clone()]);
+        (app, folder)
+    }
+
+    #[test]
+    fn an_extension_is_installed_and_its_command_comes_with_it() {
+        let source = an_extension_to_install("my-tool");
+        let (mut app, folder) = an_editor_with_its_own_extension_folder("extension-install");
+
+        // The command opens the box that asks for the folder.
+        assert!(app.run_named_command("extension.install"));
+        assert!(app.extension_box.is_some(), "the box asks for the path");
+
+        app.extension_box
+            .as_mut()
+            .expect("the box is open")
+            .set_text(&source.display().to_string());
+        app.handle_extension_box_key(&named(NamedKey::Enter), None);
+
+        assert_eq!(app.extensions.len(), 1, "the extension is installed");
+        assert!(
+            app.commands.get("my-tool.go").is_some(),
+            "its command is in the command table"
+        );
+        assert!(
+            folder.join("my-tool").is_dir(),
+            "the extension is in the folder of the user"
+        );
+        assert!(app.extension_box.is_none(), "the box is closed");
+        let said = app.status.clone().expect("the editor says what it did");
+        assert!(said.contains("装好了"), "got {said}");
+    }
+
+    #[test]
+    fn a_folder_that_is_not_an_extension_is_not_installed_and_the_reason_is_said() {
+        let directory = scratch_dir("extension-install-not-an-extension");
+        let source = directory.join("source");
+        fs::create_dir_all(&source).expect("the folder is made");
+        let (mut app, _) =
+            an_editor_with_its_own_extension_folder("extension-install-not-an-extension-editor");
+
+        assert!(app.run_named_command("extension.install"));
+        app.extension_box
+            .as_mut()
+            .expect("the box is open")
+            .set_text(&source.display().to_string());
+        app.handle_extension_box_key(&named(NamedKey::Enter), None);
+
+        assert!(app.extensions.is_empty(), "nothing was installed");
+        let said = app.status.clone().expect("the editor says why");
+        assert!(said.contains("extension.json"), "got {said}");
+        assert!(app.extension_box.is_some(), "the box stays open");
+    }
+
+    #[test]
+    fn an_extension_that_is_already_installed_is_not_installed_again() {
+        let source = an_extension_to_install("my-tool");
+        let (mut app, _) = an_editor_with_its_own_extension_folder("extension-install-twice");
+        assert!(app.install_the_extension(&source.display().to_string()));
+        assert_eq!(app.extensions.len(), 1);
+
+        assert!(!app.install_the_extension(&source.display().to_string()));
+        let said = app.status.clone().expect("the editor says why");
+        assert!(said.contains("已经装过"), "got {said}");
+        assert_eq!(app.extensions.len(), 1, "there is still one extension");
+    }
+
+    #[test]
+    fn an_extension_is_taken_away_and_its_command_goes_with_it() {
+        let source = an_extension_to_install("my-tool");
+        let (mut app, folder) = an_editor_with_its_own_extension_folder("extension-uninstall");
+        assert!(app.install_the_extension(&source.display().to_string()));
+        assert!(app.commands.get("my-tool.go").is_some(), "the command is there");
+
+        assert!(app.run_named_command("extension.uninstall"));
+        let box_ = app
+            .extension_pick_box
+            .as_ref()
+            .expect("the box lists the extensions");
+        assert_eq!(box_.items().len(), 1);
+        assert!(
+            box_.items()[0].removable,
+            "it is the user's own, so it may go"
+        );
+
+        // The first Enter says it again: nothing is taken away yet.
+        app.handle_extension_box_key(&named(NamedKey::Enter), None);
+        assert!(
+            folder.join("my-tool").is_dir(),
+            "it is still there: nothing was taken away"
+        );
+        let said = app.status.clone().expect("the editor says what it will do");
+        assert!(said.contains("回车就是删了"), "got {said}");
+
+        // The second Enter takes it away.
+        app.handle_extension_box_key(&named(NamedKey::Enter), None);
+        assert!(!folder.join("my-tool").exists(), "the folder is gone");
+        assert!(app.extensions.is_empty(), "the extension is not there anymore");
+        assert!(
+            app.commands.get("my-tool.go").is_none(),
+            "its command is gone with it"
+        );
+    }
+
+    #[test]
+    fn the_extension_of_the_project_is_not_taken_away() {
+        let (directory, extension) = a_project_with_an_extension("extension-project-stays");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_folder = Some(directory.join("extensions"));
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+
+        assert!(app.run_named_command("extension.uninstall"));
+        let box_ = app
+            .extension_pick_box
+            .as_ref()
+            .expect("the box lists the extensions");
+        assert_eq!(box_.items().len(), 1);
+        assert!(
+            !box_.items()[0].removable,
+            "the extension of the project is not the user's to take away"
+        );
+
+        app.handle_extension_box_key(&named(NamedKey::Enter), None);
+        assert!(extension.is_dir(), "the source is still there");
+        let said = app.status.clone().expect("the editor says why");
+        assert!(said.contains("关掉"), "got {said}");
+        assert!(app.extension_pick_box.is_none(), "the box is closed");
+    }
+
+    #[test]
+    fn the_extensions_are_read_again_when_they_are_reloaded() {
+        let source = an_extension_to_install("my-tool");
+        let (mut app, folder) = an_editor_with_its_own_extension_folder("extension-reload");
+        assert!(app.extensions.is_empty());
+
+        // The extension is put into the folder by hand: the reload is what
+        // finds it.
+        fs::create_dir_all(folder.join("my-tool")).expect("the folder is made");
+        fs::copy(
+            source.join("extension.json"),
+            folder.join("my-tool").join("extension.json"),
+        )
+        .expect("the manifest is copied");
+
+        assert!(app.run_named_command("extension.reload"));
+        assert_eq!(app.extensions.len(), 1, "the extension is found");
+        assert!(
+            app.commands.get("my-tool.go").is_some(),
+            "its command is in the command table"
+        );
+    }
+
+    #[test]
+    fn the_host_is_started_again_when_the_extensions_are_reloaded() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.set_extension_host(extension_host::HostProgram {
+            program: "this-program-is-not-there-at-all".to_owned(),
+            args: Vec::new(),
+        });
+        app.start_extension_host();
+        assert!(app.extension_host_problem.is_some(), "the host could not start");
+
+        // The reload starts the host again: the reason it could not start is
+        // said again, and not the one from before.
+        app.extension_host_problem = Some("the reason from before".to_owned());
+        app.reload_the_extensions();
+        let problem = app
+            .extension_host_problem
+            .clone()
+            .expect("the host was asked again");
+        assert!(problem.contains("扩展宿主起不来"), "got {problem}");
+        assert_ne!(problem, "the reason from before", "the reason is a new one");
+    }
+
+    /// The fake host of the checks, when it has been built.
+    ///
+    /// The binary belongs to the crate of the extension host: it is built
+    /// when the whole workspace is checked. A check that is not run is not a
+    /// check that passed, and it says so.
+    fn the_fake_host() -> Option<PathBuf> {
+        let name = if cfg!(windows) {
+            "fake-extension-host.exe"
+        } else {
+            "fake-extension-host"
+        };
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(if cfg!(debug_assertions) { "debug" } else { "release" })
+            .join(name);
+        if path.is_file() {
+            Some(path)
+        } else {
+            eprintln!(
+                "BLOCKED: the fake host has not been built ({}); the check of the host that is \
+                 replaced is not run at all. Build the whole workspace and run it again.",
+                path.display()
+            );
+            None
+        }
+    }
+
+    #[test]
+    fn the_host_that_is_running_knows_about_the_extension_that_was_just_installed() {
+        // The host is told which extensions there are when it is started: a
+        // host that is not started again does not know about the extension
+        // that was just installed. The fake host says which extensions it was
+        // told, and the log of the run is where the editor keeps what it
+        // heard.
+        let Some(host) = the_fake_host() else {
+            return;
+        };
+        let source = an_extension_to_install("my-tool");
+        let (mut app, _) = an_editor_with_its_own_extension_folder("extension-host-restart");
+        let log = scratch("extension-host-restart.log");
+        app.dev_log = Some(devlog::DevLog::open(log.clone()));
+
+        app.set_extension_host(extension_host::HostProgram {
+            program: host.display().to_string(),
+            args: Vec::new(),
+        });
+        app.start_extension_host();
+        assert!(app.extension_host.is_some(), "the host is running");
+
+        // The extension is installed: the host is told about it when it is
+        // started again.
+        assert!(app.install_the_extension(&source.display().to_string()));
+
+        // What the host said about the extensions it was told is in the log.
+        let mut said = String::new();
+        for _ in 0..100 {
+            app.pump_extension_host();
+            said = fs::read_to_string(&log).unwrap_or_default();
+            if said.contains("my-tool") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            said.contains("my-tool"),
+            "the host that is running now was told about the extension: {said}"
+        );
     }
 
     #[test]

@@ -403,6 +403,11 @@ pub fn default_registry() -> CommandRegistry {
         command("debug.pick", "挑一个调试配置", "调试", "ctrl+alt+l", When::Always),
         command("agent.startTurn", "把当前内容交给 Agent", "Agent", "ctrl+m", When::Always),
         command("view.agentPanel", "显示或收起 Agent 面板", "视图", "ctrl+shift+m", When::Always),
+        // The three commands of the extensions: install one, take one away,
+        // and read the folders of the extensions again.
+        command("extension.install", "安装扩展…", "扩展", "ctrl+alt+e", When::Always),
+        command("extension.uninstall", "卸载扩展…", "扩展", "ctrl+alt+x", When::Always),
+        command("extension.reload", "重新加载扩展", "扩展", "ctrl+alt+r", When::Always),
     ];
     for command in commands {
         registry

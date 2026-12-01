@@ -90,11 +90,28 @@ pub fn run() {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let answer = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "ok": true, "name": "fake" },
-            }),
+            "initialize" => {
+                // The host says which extensions it was told about: the
+                // editor's side has to be able to see that the host running
+                // now knows about the extension that was just installed.
+                let extensions: Vec<String> = message
+                    .get("params")
+                    .and_then(|params| params.get("extensions"))
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get("id").and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "ok": true, "name": "fake", "extensions": extensions },
+                })
+            }
             "activate" => {
                 // The fake host has no extension to load: it says that it is
                 // awake, and that the extension brought no commands of its

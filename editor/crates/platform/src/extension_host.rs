@@ -35,6 +35,8 @@ use codeweaver_extensions::Installed;
 use codeweaver_text::{Buffer, TextOffset};
 use serde_json::Value;
 
+use crate::extension_box::ExtensionItem;
+
 pub use codeweaver_extension_host::{HostEvent, HostSession, LoadedExtension, Subject};
 
 /// The methods that make the editor **do** something, rather than answer.
@@ -220,6 +222,48 @@ pub fn loaded_of(extensions: &[Installed], extension_id: &str) -> Option<LoadedE
         folder: installed.folder.display().to_string(),
         main,
     })
+}
+
+/// Installs the extension in `source` into the extensions folder.
+///
+/// The extensions that are installed already are known: an extension whose
+/// **id** is the same is not installed a second time — the id is what an
+/// extension is, and the folder it lives in may be written in any way.
+pub fn install_into(
+    source: &Path,
+    folder: &Path,
+    known: &[Installed],
+) -> Result<Installed, String> {
+    codeweaver_extensions::install(source, folder, known)
+}
+
+/// Takes an extension away.
+///
+/// Only an extension that is in the extensions folder of the user may go: an
+/// extension of the project is the person's own source, and deleting it would
+/// be a surprise.
+pub fn remove_from(installed: &Installed, user_folder: &Path) -> Result<(), String> {
+    codeweaver_extensions::uninstall(installed, user_folder)
+}
+
+/// The extensions that are installed, as the box that asks which one goes
+/// shows them.
+///
+/// Whether one of them may be taken away is decided **here**: only an
+/// extension that is in the extensions folder of the user may go. The one of
+/// the project is the person's own source — it stays, and the box says so.
+pub fn removable_of(extensions: &[Installed], user_folder: Option<&Path>) -> Vec<ExtensionItem> {
+    extensions
+        .iter()
+        .map(|installed| ExtensionItem {
+            id: installed.manifest.id(),
+            name: installed.manifest.display_name.clone(),
+            version: installed.manifest.version.clone(),
+            folder: installed.folder.clone(),
+            removable: user_folder
+                .is_some_and(|folder| codeweaver_extensions::is_in(&installed.folder, folder)),
+        })
+        .collect()
 }
 
 /// The program of the host, and its arguments.

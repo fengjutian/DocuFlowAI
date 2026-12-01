@@ -39,7 +39,10 @@ fn the_host_is_asked_to_initialize_and_answers() {
         .expect("the request is written");
     let answer = wait_for_answer(&mut client, id);
     assert!(answer.error.is_none(), "got {answer:?}");
-    assert_eq!(answer.result, Some(json!({ "ok": true, "name": "fake" })));
+    assert_eq!(
+        answer.result,
+        Some(json!({ "ok": true, "name": "fake", "extensions": [] }))
+    );
     client.shutdown();
 }
 

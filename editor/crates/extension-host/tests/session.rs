@@ -57,8 +57,40 @@ fn the_host_says_hello_and_the_session_is_ready() {
             assert!(error.is_none(), "got {error:?}");
             assert_eq!(
                 result,
-                Some(serde_json::json!({ "ok": true, "name": "fake" })),
+                Some(serde_json::json!({ "ok": true, "name": "fake", "extensions": [] })),
                 "the host said what it is"
+            );
+        }
+        other => panic!("expected an answer, got {other:?}"),
+    }
+    session.shutdown();
+}
+
+#[test]
+fn the_host_says_which_extensions_it_was_told_about() {
+    // The host is told which extensions there are when it is started: a host
+    // that was not started again does not know about the extension that was
+    // just installed, and the editor has to be able to see the difference.
+    let mut session = a_session(
+        &[],
+        &[ExtensionSpec {
+            id: "codeweaver.one".to_owned(),
+            folder: "C:/ext/one".to_owned(),
+            main: "./main.js".to_owned(),
+            activation: Vec::new(),
+        }],
+    );
+    let events = wait_for(&mut session, |events| {
+        answered(events, &Subject::Handshake).is_some()
+    });
+    let answer = answered(&events, &Subject::Handshake).expect("the host said hello");
+    match answer {
+        HostEvent::Answer { result, .. } => {
+            let result = result.expect("the host answered");
+            assert_eq!(
+                result["extensions"],
+                serde_json::json!(["codeweaver.one"]),
+                "the host was told about the extension"
             );
         }
         other => panic!("expected an answer, got {other:?}"),
