@@ -62,16 +62,29 @@ pub enum DapEvent {
         reason: String,
         thread_id: i64,
         all_threads_stopped: bool,
+        /// The numbers of the breakpoints the program stopped at.
+        ///
+        /// These are the numbers the adapter gave the breakpoints when they
+        /// were set: the program says which breakpoints it stopped at, and
+        /// the editor counts the hits of those and of no other.
+        hit_breakpoint_ids: Vec<i64>,
     },
     /// The program is running again.
     Continued { thread_id: i64 },
     /// The adapter said something.
     Output { category: String, text: String },
-    /// A breakpoint of the editor was placed.
+    /// The adapter says something about one of the breakpoints.
     Breakpoint {
+        /// Why the adapter says it: the breakpoint is new, changed or gone.
+        reason: String,
         verified: bool,
         line: Option<u32>,
         message: Option<String>,
+        /// How many times the breakpoint has been hit.
+        ///
+        /// The adapter says it only when it wants to; the editor counts the
+        /// hits by itself when the adapter does not.
+        hit_count: Option<u64>,
     },
     /// The debug session is over.
     Terminated,
@@ -201,6 +214,18 @@ fn parse_event(value: &Value) -> Option<DapEvent> {
             .unwrap_or_default()
             .to_owned()
     };
+    // The breakpoint event carries the breakpoint itself inside the body:
+    // `{"reason": "changed", "breakpoint": {…}}`. Reading the fields of the
+    // breakpoint at the top of the body finds nothing, and the adapter then
+    // says nothing that the person hears.
+    let breakpoint = body.and_then(|body| body.get("breakpoint"));
+    let break_text = |name: &str| {
+        breakpoint
+            .and_then(|breakpoint| breakpoint.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     match value.get("event")?.as_str()? {
         "initialized" => Some(DapEvent::Initialized),
         "stopped" => Some(DapEvent::Stopped {
@@ -210,6 +235,15 @@ fn parse_event(value: &Value) -> Option<DapEvent> {
                 .and_then(|body| body.get("allThreadsStopped"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            hit_breakpoint_ids: body
+                .and_then(|body| body.get("hitBreakpointIds"))
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_i64)
+                        .collect::<Vec<i64>>()
+                })
+                .unwrap_or_default(),
         }),
         "continued" => Some(DapEvent::Continued {
             thread_id: number("threadId"),
@@ -228,15 +262,19 @@ fn parse_event(value: &Value) -> Option<DapEvent> {
             })
         }
         "breakpoint" => Some(DapEvent::Breakpoint {
-            verified: body
-                .and_then(|body| body.get("verified"))
+            reason: text("reason"),
+            verified: breakpoint
+                .and_then(|breakpoint| breakpoint.get("verified"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            line: body
-                .and_then(|body| body.get("line"))
+            line: breakpoint
+                .and_then(|breakpoint| breakpoint.get("line"))
                 .and_then(Value::as_u64)
                 .map(|line| line as u32),
-            message: Some(text("message")),
+            message: Some(break_text("message")),
+            hit_count: breakpoint
+                .and_then(|breakpoint| breakpoint.get("hitCount"))
+                .and_then(Value::as_u64),
         }),
         "terminated" => Some(DapEvent::Terminated),
         "exited" => Some(DapEvent::Exited { code: number("exitCode") }),
@@ -405,16 +443,19 @@ impl Client {
         lines: &[u32],
     ) -> Result<(), DapError> {
         let breakpoints: Vec<BreakpointRequest> =
-            lines.iter().map(|line| (*line, None)).collect();
+            lines.iter().map(|line| BreakpointRequest::every_time(*line)).collect();
         self.set_breakpoints_with_conditions(path, &breakpoints)
     }
 
-    /// Tells the adapter where the breakpoints are, and what has to be true
-    /// for the program to stop at them.
+    /// Tells the adapter where the breakpoints are, what has to be true for
+    /// the program to stop at them, and how many times it has to come to that
+    /// line before it stops there.
     ///
     /// A breakpoint without a condition stops the program every time it comes
     /// to that line. A breakpoint with one stops it only when the condition
-    /// is true, which is what the adapter has to work out.
+    /// is true, which is what the adapter has to work out. A breakpoint with
+    /// a hit condition stops it the Nth time it comes to that line, which is
+    /// also the adapter's business.
     ///
     /// The path is the path of the file on the disk: an adapter reads the
     /// file of the program from there, and an address of the editor
@@ -426,16 +467,17 @@ impl Client {
     ) -> Result<(), DapError> {
         let source_breakpoints: Vec<crate::protocol::SourceBreakpoint> = breakpoints
             .iter()
-            .map(|(line, condition)| crate::protocol::SourceBreakpoint {
-                line: *line,
+            .map(|breakpoint| crate::protocol::SourceBreakpoint {
+                line: breakpoint.line,
                 source: Some(crate::protocol::Source {
                     path: Some(path.to_owned()),
                     name: None,
                 }),
-                condition: condition.clone(),
+                condition: breakpoint.condition.clone(),
+                hit_condition: breakpoint.hit_condition.clone(),
             })
             .collect();
-        let lines: Vec<u32> = breakpoints.iter().map(|(line, _)| *line).collect();
+        let lines: Vec<u32> = breakpoints.iter().map(|breakpoint| breakpoint.line).collect();
         self.request(
             "setBreakpoints",
             json!({

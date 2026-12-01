@@ -181,6 +181,45 @@ impl Shape {
             }
         }
     }
+/// The shape without the columns that are not kept.
+    ///
+    /// A window whose column shows nothing cannot be put back — there is no
+    /// file to open — so that column is left out. The place it had is given
+    /// to its brother, exactly as when a column is closed.
+    ///
+    /// `keep` says which columns are kept, in the order a person reads them.
+    /// Returns `None` when no column is kept at all.
+    pub fn pruned(&self, keep: &[bool]) -> Option<Shape> {
+        let mut index = 0;
+        self.prune(keep, &mut index)
+    }
+
+    /// The shape without the columns that are not kept, counting the columns
+    /// as they are met.
+    fn prune(&self, keep: &[bool], index: &mut usize) -> Option<Shape> {
+        match self {
+            Shape::Leaf => {
+                let kept = keep.get(*index).copied().unwrap_or(false);
+                *index += 1;
+                kept.then_some(Shape::Leaf)
+            }
+            Shape::Split { axis, first, second } => {
+                let first = first.prune(keep, index);
+                let second = second.prune(keep, index);
+                match (first, second) {
+                    (Some(first), Some(second)) => Some(Shape::Split {
+                        axis: *axis,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    }),
+                    // One half is gone: the other one takes its place.
+                    (Some(first), None) => Some(first),
+                    (None, Some(second)) => Some(second),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -292,5 +331,34 @@ mod tests {
             .expect("it is divided");
         let again = Shape::of_leaves(2).split_at(1, Axis::Stacked);
         assert_eq!(shape, again.expect("it is divided"));
+    }
+
+    #[test]
+    fn a_column_that_is_left_out_leaves_its_place_to_its_brother() {
+        // Two columns side by side, the right one divided downwards: three
+        // columns in all. The left one is left out: the two parts of the
+        // right one stay under each other, and the window has two columns.
+        let shape = Shape::of_leaves(2)
+            .split_at(1, Axis::Stacked)
+            .expect("it is divided");
+        let pruned = shape.pruned(&[false, true, true]).expect("something is left");
+        assert_eq!(pruned.leaves(), 2);
+        assert!(pruned.has_stacked(), "the column under it is still under it");
+    }
+
+    #[test]
+    fn the_column_under_another_one_takes_its_place_when_the_one_above_goes() {
+        let shape = Shape::of_leaves(2)
+            .split_at(1, Axis::Stacked)
+            .expect("it is divided");
+        let pruned = shape.pruned(&[true, false, true]).expect("something is left");
+        assert_eq!(pruned.leaves(), 2);
+        assert!(!pruned.has_stacked(), "the window is a row again");
+    }
+
+    #[test]
+    fn a_shape_whose_columns_are_all_left_out_is_nothing() {
+        let shape = Shape::of_leaves(2);
+        assert!(shape.pruned(&[false, false]).is_none());
     }
 }

@@ -8,7 +8,7 @@
 //! The editor never waits for the adapter: the events are read once per
 //! frame, the way the output of the agent and of a task is read.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use codeweaver_dap::handshake::{Handshake, Step};
@@ -103,6 +103,19 @@ pub struct Breakpoints {
     /// A breakpoint without one stops the program every time it comes to that
     /// line.
     conditions: BTreeMap<String, BTreeMap<u32, String>>,
+    /// How many times the program has to come to that line before it stops
+    /// there, by the file and the line it is on.
+    ///
+    /// This is the *hit condition*: it is not a condition. A condition says
+    /// **what** has to be true, a hit condition says **which time** it stops.
+    /// The two are kept apart: setting one does not take the other away.
+    hit_conditions: BTreeMap<String, BTreeMap<u32, String>>,
+    /// How many times the program has stopped at every breakpoint, by the file
+    /// and the line it is on.
+    ///
+    /// The count belongs to the session: a new session starts the counting
+    /// again, and a breakpoint that is taken away takes its count with it.
+    hit_counts: BTreeMap<String, BTreeMap<u32, u64>>,
 }
 
 impl Breakpoints {
@@ -119,6 +132,9 @@ impl Breakpoints {
             // A breakpoint that is gone takes its condition with it: the
             // condition belongs to the breakpoint.
             self.forget_the_condition(uri, line);
+            // The hit condition and the count belong to the breakpoint too.
+            self.forget_the_hit_condition(uri, line);
+            self.forget_the_hit_count(uri, line);
             false
         } else {
             lines.insert(line);
@@ -162,6 +178,79 @@ impl Breakpoints {
         }
     }
 
+    /// How many times the program has to come to that line before it stops
+    /// there, when the breakpoint says so.
+    pub fn hit_condition_of(&self, uri: &str, line: u32) -> Option<&str> {
+        self.hit_conditions
+            .get(uri)
+            .and_then(|conditions| conditions.get(&line))
+            .map(String::as_str)
+    }
+
+    /// Says how many times the program has to come to that line before it
+    /// stops there, or takes that away.
+    ///
+    /// An empty hit condition is no hit condition: the breakpoint stops the
+    /// program every time it comes to that line.
+    pub fn set_hit_condition(&mut self, uri: &str, line: u32, hit_condition: Option<&str>) {
+        let hit_condition = hit_condition.map(str::trim).filter(|text| !text.is_empty());
+        match hit_condition {
+            Some(text) => {
+                self.hit_conditions
+                    .entry(uri.to_owned())
+                    .or_default()
+                    .insert(line, text.to_owned());
+            }
+            None => self.forget_the_hit_condition(uri, line),
+        }
+    }
+
+    /// Takes the hit condition of the breakpoint of a line away.
+    fn forget_the_hit_condition(&mut self, uri: &str, line: u32) {
+        let Some(conditions) = self.hit_conditions.get_mut(uri) else {
+            return;
+        };
+        conditions.remove(&line);
+        if conditions.is_empty() {
+            self.hit_conditions.remove(uri);
+        }
+    }
+
+    /// How many times the program has stopped at the breakpoint of a line.
+    pub fn hit_count_of(&self, uri: &str, line: u32) -> Option<u64> {
+        self.hit_counts
+            .get(uri)
+            .and_then(|counts| counts.get(&line))
+            .copied()
+    }
+
+    /// Says how many times the program has stopped at the breakpoint of a line.
+    pub fn set_hit_count(&mut self, uri: &str, line: u32, count: u64) {
+        self.hit_counts
+            .entry(uri.to_owned())
+            .or_default()
+            .insert(line, count);
+    }
+
+    /// Takes the count of the breakpoint of a line away.
+    fn forget_the_hit_count(&mut self, uri: &str, line: u32) {
+        let Some(counts) = self.hit_counts.get_mut(uri) else {
+            return;
+        };
+        counts.remove(&line);
+        if counts.is_empty() {
+            self.hit_counts.remove(uri);
+        }
+    }
+
+    /// Forgets the counts of every breakpoint.
+    ///
+    /// The counts belong to the session: a new session starts the counting
+    /// again, even though the breakpoints are still there.
+    pub fn forget_the_hit_counts(&mut self) {
+        self.hit_counts.clear();
+    }
+
     /// The conditions of the breakpoints of a file, by the line they are on.
     pub fn conditions_of(&self, uri: &str) -> BTreeMap<u32, String> {
         self.conditions.get(uri).cloned().unwrap_or_default()
@@ -170,16 +259,24 @@ impl Breakpoints {
     /// The breakpoints of a file with their conditions.
     ///
     /// This is what the adapter is told: the line the program is to stop at,
-    /// and what has to be true for it to stop there.
+    /// what has to be true for it to stop there, and how many times it has to
+    /// come to that line before it stops there.
     pub fn with_conditions_of(&self, uri: &str) -> Vec<BreakpointRequest> {
         let conditions = self.conditions_of(uri);
+        let hit_conditions = self.hit_conditions_of(uri);
         self.lines_of(uri)
             .into_iter()
-            .map(|line| {
-                let condition = conditions.get(&line).cloned();
-                (line, condition)
+            .map(|line| BreakpointRequest {
+                line,
+                condition: conditions.get(&line).cloned(),
+                hit_condition: hit_conditions.get(&line).cloned(),
             })
             .collect()
+    }
+
+    /// The hit conditions of the breakpoints of a file, by the line they are on.
+    pub fn hit_conditions_of(&self, uri: &str) -> BTreeMap<u32, String> {
+        self.hit_conditions.get(uri).cloned().unwrap_or_default()
     }
 
     /// Every file that has breakpoints, with their conditions.
@@ -188,11 +285,13 @@ impl Breakpoints {
             .into_iter()
             .map(|(uri, lines)| {
                 let conditions = self.conditions_of(&uri);
+                let hit_conditions = self.hit_conditions_of(&uri);
                 let breakpoints = lines
                     .into_iter()
-                    .map(|line| {
-                        let condition = conditions.get(&line).cloned();
-                        (line, condition)
+                    .map(|line| BreakpointRequest {
+                        line,
+                        condition: conditions.get(&line).cloned(),
+                        hit_condition: hit_conditions.get(&line).cloned(),
                     })
                     .collect();
                 (uri, breakpoints)
@@ -274,6 +373,13 @@ impl Breakpoints {
         // The condition belongs to the breakpoint: it goes where the
         // breakpoint goes.
         let mut next_conditions = self.conditions.get(uri).cloned().unwrap_or_default();
+        // The hit condition belongs to the breakpoint: it goes where the
+        // breakpoint goes.
+        let mut next_hit_conditions = self.hit_conditions.get(uri).cloned().unwrap_or_default();
+        // The count does **not** go with it: a breakpoint that moved is a
+        // breakpoint at another place, and the program has not stopped there
+        // yet.
+        let mut counts = self.hit_counts.get(uri).cloned().unwrap_or_default();
         for (line, anchor) in &places {
             // The anchor knows where the text is; the line is where that
             // text is.
@@ -290,6 +396,10 @@ impl Breakpoints {
                 if let Some(condition) = next_conditions.remove(line) {
                     next_conditions.insert(now, condition);
                 }
+                if let Some(hit_condition) = next_hit_conditions.remove(line) {
+                    next_hit_conditions.insert(now, hit_condition);
+                }
+                counts.remove(line);
             }
             next.insert(now, *anchor);
         }
@@ -299,6 +409,16 @@ impl Breakpoints {
             self.conditions.remove(uri);
         } else {
             self.conditions.insert(uri.to_owned(), next_conditions);
+        }
+        if next_hit_conditions.is_empty() {
+            self.hit_conditions.remove(uri);
+        } else {
+            self.hit_conditions.insert(uri.to_owned(), next_hit_conditions);
+        }
+        if counts.is_empty() {
+            self.hit_counts.remove(uri);
+        } else {
+            self.hit_counts.insert(uri.to_owned(), counts);
         }
         moved
     }
@@ -315,6 +435,10 @@ pub struct BreakpointMark {
     pub line: u32,
     /// Whether the breakpoint has a condition.
     pub conditional: bool,
+    /// How many times the program has stopped at this breakpoint.
+    ///
+    /// The count is of the session: a new session counts from the start.
+    pub hit_count: Option<u64>,
 }
 
 /// The debug session.
@@ -360,6 +484,24 @@ pub struct Debugger {
     pub evaluating: Vec<String>,
     /// The program that is being debugged.
     pub program: String,
+    /// The numbers the adapter gave the breakpoints, and where they are.
+    ///
+    /// The adapter says which breakpoints the program stopped at by their
+    /// numbers, and the numbers are the ones it gave when the breakpoints
+    /// were set. The editor counts the hits of the breakpoints those numbers
+    /// belong to, and of no other.
+    breakpoint_ids: HashMap<i64, (String, u32)>,
+    /// How many times the program has stopped at every breakpoint.
+    ///
+    /// The key is the file (as the adapter writes it) and the line.
+    hit_counts: HashMap<(String, u32), u64>,
+    /// The files the breakpoints were asked about, in the order they were
+    /// asked.
+    ///
+    /// The answer of the adapter comes back with the breakpoints of one file.
+    /// Which file that is, the answer says it when the adapter says it; when
+    /// it does not, this list says it.
+    asked_files: VecDeque<String>,
 }
 
 impl Debugger {
@@ -405,7 +547,29 @@ impl Debugger {
             selected_frame: 0,
             evaluating: Vec::new(),
             program,
+            breakpoint_ids: HashMap::new(),
+            hit_counts: HashMap::new(),
+            asked_files: VecDeque::new(),
         })
+    }
+
+    /// How many times the program has stopped at every breakpoint.
+    ///
+    /// The key is the file (as the adapter writes it) and the line.
+    pub fn hit_counts(&self) -> &HashMap<(String, u32), u64> {
+        &self.hit_counts
+    }
+
+    /// Counts one hit of the breakpoint with that number.
+    ///
+    /// A number the editor does not know is a breakpoint of somebody else:
+    /// there is nothing to count, and nothing is said about it.
+    fn count_the_hit(&mut self, id: i64) {
+        let Some((path, line)) = self.breakpoint_ids.get(&id).cloned() else {
+            return;
+        };
+        let count = self.hit_counts.entry((path, line)).or_insert(0);
+        *count += 1;
     }
 
     /// Collects what the adapter has said, and sends what is due.
@@ -437,6 +601,44 @@ impl Debugger {
             }
         }
 
+        // What the adapter says about the breakpoints it was told.
+        //
+        // The answer of the adapter is where a condition it does not accept
+        // is said out loud: a condition that is swallowed is a condition the
+        // person never learns about.
+        //
+        // The answer is read **before** the events: it is the answer that
+        // says which number the adapter gave each breakpoint, and the events
+        // that come later say which of those numbers the program stopped at.
+        // Reading them the other way round loses the hits that come in the
+        // same turn as the answer.
+        for answer in self.client.drain_breakpoints() {
+            match answer {
+                Ok(breakpoints) => {
+                    let asked = self.asked_files.pop_front();
+                    for breakpoint in breakpoints {
+                        // The file the breakpoint is in: the answer says it
+                        // when the adapter says it, and the file that was
+                        // asked about when it does not.
+                        let path = breakpoint
+                            .source
+                            .as_ref()
+                            .and_then(|source| source.path.clone())
+                            .or(asked.clone());
+                        if let (Some(id), Some(path), Some(line)) =
+                            (breakpoint.id, path, breakpoint.line)
+                        {
+                            self.breakpoint_ids.insert(id, (path, line));
+                        }
+                        if let Some(message) = breakpoint.message {
+                            self.push_output(&format!("断点：{message}"));
+                        }
+                    }
+                }
+                Err(error) => self.push_output(&format!("断点放不下：{error}")),
+            }
+        }
+
         for event in self.client.drain_events() {
             changed = true;
             match event {
@@ -449,9 +651,19 @@ impl Debugger {
                     let steps = self.handshake.when_it_is_ready(&files);
                     self.send_steps(&steps);
                 }
-                DapEvent::Stopped { thread_id, .. } => {
+                DapEvent::Stopped {
+                    thread_id,
+                    hit_breakpoint_ids,
+                    ..
+                } => {
                     self.thread_id = thread_id;
                     self.state = DebugState::Stopped;
+                    // The program says which breakpoints it stopped at, by
+                    // the numbers the adapter gave them: the hits of those
+                    // and of no other are counted.
+                    for id in hit_breakpoint_ids {
+                        self.count_the_hit(id);
+                    }
                     self.variables.clear();
                     self.frame = None;
                     self.frame_id = None;
@@ -468,9 +680,11 @@ impl Debugger {
                 }
                 DapEvent::Output { text, .. } => self.push_output(&text),
                 DapEvent::Breakpoint {
+                    reason,
                     verified,
                     line,
                     message,
+                    hit_count,
                 } => {
                     // The adapter says what it thinks of the breakpoint: a
                     // condition it does not accept is said out loud, not
@@ -478,10 +692,25 @@ impl Debugger {
                     let place = line
                         .map(|line| format!("第 {line} 行"))
                         .unwrap_or_else(|| "有一处".to_owned());
+                    // Why the adapter is talking about the breakpoint at all.
+                    let what = match reason.as_str() {
+                        "new" => "新放下的",
+                        "changed" => "变了",
+                        "removed" => "没了",
+                        _ => "",
+                    };
                     if let Some(message) = message {
                         self.push_output(&format!("{place}的断点：{message}"));
                     } else if !verified {
                         self.push_output(&format!("{place}的断点放不下"));
+                    } else if let Some(count) = hit_count {
+                        // The adapter sometimes says how many times the
+                        // breakpoint was hit. The editor counts the hits by
+                        // itself, and the adapter's word is the truth when it
+                        // says one.
+                        self.push_output(&format!("{place}的断点被命中 {count} 次"));
+                    } else if !what.is_empty() {
+                        self.push_output(&format!("{place}的断点{what}"));
                     }
                 }
                 DapEvent::Terminated => {
@@ -496,24 +725,6 @@ impl Debugger {
                     self.state = DebugState::Finished;
                     self.push_output(&reason);
                 }
-            }
-        }
-
-        // What the adapter says about the breakpoints it was told.
-        //
-        // The answer of the adapter is where a condition it does not accept
-        // is said out loud: a condition that is swallowed is a condition the
-        // person never learns about.
-        for answer in self.client.drain_breakpoints() {
-            match answer {
-                Ok(breakpoints) => {
-                    for breakpoint in breakpoints {
-                        if let Some(message) = breakpoint.message {
-                            self.push_output(&format!("断点：{message}"));
-                        }
-                    }
-                }
-                Err(error) => self.push_output(&format!("断点放不下：{error}")),
             }
         }
 
@@ -623,6 +834,13 @@ impl Debugger {
     fn send_steps(&mut self, steps: &[Step]) {
         let mut errors = Vec::new();
         for step in steps {
+            // The file the breakpoints are asked about is remembered: the
+            // answer of the adapter comes back with the breakpoints of one
+            // file, and the answer does not always say which file it is
+            // about.
+            if let Step::SetBreakpoints { path, .. } = step {
+                self.asked_files.push_back(path.clone());
+            }
             if let Err(error) = self.client.send_step(step) {
                 errors.push(error.to_string());
             }

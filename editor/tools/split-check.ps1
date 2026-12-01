@@ -13,6 +13,11 @@
 # 3. The right of the status bar says which column has the keyboard.
 # 4. A click in a column gives the keyboard to that column.
 # 5. Closing the last tab of a column takes the column away.
+# 6. Ctrl+\ again divides the window once more: there are three columns, and
+#    the third one has a strip of tabs of its own.
+# 7. Ctrl+Shift+\ divides the window downwards: the column under the third
+#    one has a strip of tabs of its own, and the bar at the bottom says that
+#    the window is divided downwards.
 #
 # The places of the columns are worked out the same way the editor works them
 # out: the bar of the activities (48), the side bar (220), the gap (16), the
@@ -35,6 +40,8 @@ $shotOne = Join-Path $logs 'split-one.png'
 $shotTwo = Join-Path $logs 'split-two.png'
 $shotClick = Join-Path $logs 'split-click.png'
 $shotClosed = Join-Path $logs 'split-closed.png'
+$shotThree = Join-Path $logs 'split-three.png'
+$shotDown = Join-Path $logs 'split-down.png'
 $report = Join-Path $logs 'split-check.json'
 
 $sig = @'
@@ -100,6 +107,7 @@ Write-Output "the script is scale aware: $scriptIsAware"
 $TOPMOST = [IntPtr](-1)
 $SWP_SHOWWINDOW = 0x0040
 $VK_CONTROL = 0x11
+$VK_SHIFT = 0x10
 $VK_W = 0x57
 $VK_BACKSLASH = 0xDC
 
@@ -123,6 +131,9 @@ $AGENT_MAX = 520.0
 # The height of the strip of tabs and the row that says where the file is.
 $TAB_BAR = 34.0
 $BREADCRUMBS = 24.0
+
+# The height of the bar at the bottom of the window.
+$STATUS_HEIGHT = 24.0
 
 if (-not (Test-Path $exe)) {
     throw "the editor is not built; run 'cargo build -p codeweaver-editor' first"
@@ -504,6 +515,63 @@ try {
         Check 'the column goes away when its last tab is closed' `
             ($tabsGone -lt 20 -and $numbersGone -lt 3) `
             "$tabsGone pixels of ink in the strip of the second column and $numbersGone in its numbers after it was closed"
+
+        # The window is one column again. It is divided twice more: there are
+        # three columns, and the third one has a strip of tabs of its own.
+        $columnWidthThree = ($textRight - $edge - 2 * $SEPARATOR) / 3.0
+        $thirdColumn = $edge + 2 * ($columnWidthThree + $SEPARATOR)
+        Write-Host "the third column starts at $thirdColumn"
+
+        # The strip of tabs of the third column, and the bar at the bottom.
+        # The bar is measured wide: it says which column has the keyboard,
+        # and that text grows to the left when the window is divided
+        # downwards.
+        $single = Save-Window $handle $shotOne
+        $tabsSingle = Region $single $thirdColumn 2 120 30
+        $tabsBeforeThree = Count-Ink $single.Bitmap $tabsSingle.Left $tabsSingle.Top $tabsSingle.Width $tabsSingle.Height
+        $statusSingle = Region $single ($width - 300) ($height - 20) 290 16
+        $statusBeforeThree = Count-Ink $single.Bitmap $statusSingle.Left $statusSingle.Top $statusSingle.Width $statusSingle.Height
+
+        Focus-Editor $handle
+        Send-Chord @($VK_CONTROL) $VK_BACKSLASH
+        Start-Sleep -Seconds 2
+        Focus-Editor $handle
+        Send-Chord @($VK_CONTROL) $VK_BACKSLASH
+        Start-Sleep -Seconds 2
+
+        $three = Save-Window $handle $shotThree
+        Write-Host "saved $shotThree"
+        $tabsThree = Region $three $thirdColumn 2 120 30
+        $tabsAfterThree = Count-Ink $three.Bitmap $tabsThree.Left $tabsThree.Top $tabsThree.Width $tabsThree.Height
+        $statusThree = Region $three ($width - 300) ($height - 20) 290 16
+        $statusAfterThree = Count-Ink $three.Bitmap $statusThree.Left $statusThree.Top $statusThree.Width $statusThree.Height
+        Write-Host "the strip of the third column: $tabsBeforeThree pixels of ink before the splits, $tabsAfterThree after"
+        Write-Host "the bar at the bottom: $statusBeforeThree pixels of ink before, $statusAfterThree after"
+
+        Check 'the window can hold three columns' `
+            ($tabsAfterThree -gt 20 -and $tabsBeforeThree -lt 20) `
+            "$tabsBeforeThree pixels of ink in the strip of the third column before the splits, $tabsAfterThree after"
+
+        # Ctrl+Shift+\ divides the window downwards. The column under the
+        # third one is an editor of its own: it has a strip of tabs of its
+        # own, at the height of the middle of the window.
+        $middle = ($height - $STATUS_HEIGHT) / 2.0
+        Focus-Editor $handle
+        Send-Chord @($VK_CONTROL, $VK_SHIFT) $VK_BACKSLASH
+        Start-Sleep -Seconds 2
+
+        $down = Save-Window $handle $shotDown
+        Write-Host "saved $shotDown"
+        $under = Region $down $thirdColumn ($middle + 2) 120 $TAB_BAR
+        $inkUnder = Count-Ink $down.Bitmap $under.Left $under.Top $under.Width $under.Height
+        $statusDown = Region $down ($width - 300) ($height - 20) 290 16
+        $statusAfterDown = Count-Ink $down.Bitmap $statusDown.Left $statusDown.Top $statusDown.Width $statusDown.Height
+        Write-Host "the strip of tabs under the third column: $inkUnder pixels of ink"
+        Write-Host "the bar at the bottom: $statusAfterThree pixels of ink before, $statusAfterDown after"
+
+        Check 'the window can be divided downwards' `
+            ($inkUnder -gt 20 -and $statusAfterDown -gt $statusAfterThree) `
+            "$inkUnder pixels of ink in the strip of tabs under the column, the bar at the bottom went from $statusAfterThree to $statusAfterDown"
 
         $passed = @($script:checks | Where-Object { $_.ok }).Count
         $failed = @($script:checks | Where-Object { -not $_.ok }).Count

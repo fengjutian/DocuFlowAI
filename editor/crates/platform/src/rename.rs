@@ -7,8 +7,62 @@
 //! The box knows which name it is about, so that the editor can say where
 //! the name is in the document without keeping that in two places.
 
+use codeweaver_lsp::protocol::WorkspaceEdit;
 use codeweaver_text::Buffer;
 use winit::keyboard::{Key, NamedKey};
+
+/// What a rename is about to change.
+///
+/// The user is told this **before** anything is changed: a rename that
+/// touches thirty places in six files is not something that should happen
+/// because somebody pressed a key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenameSummary {
+    /// The files that change, by their name.
+    pub files: Vec<String>,
+    /// How many places change in all.
+    pub places: usize,
+}
+
+impl RenameSummary {
+    /// What the summary says, in words.
+    pub fn say(&self, old_name: &str, new_name: &str) -> String {
+        if self.files.is_empty() {
+            return format!("没有地方要改成 {new_name}");
+        }
+        let mut text = format!("要把 {old_name} 改成 {new_name}：");
+        text.push_str(&format!("{} 个文件，{} 处", self.files.len(), self.places));
+        if self.files.len() <= 4 {
+            text.push_str(&format!("（{}）", self.files.join("、")));
+        }
+        text
+    }
+}
+
+/// Says what a rename is about to change.
+///
+/// The files are named by their own name, not by their address: a person
+/// cannot do anything with a URI.
+pub fn summary_of(edit: &WorkspaceEdit) -> RenameSummary {
+    let files: Vec<String> = edit.files().iter().map(|uri| name_of(uri)).collect();
+    let places: usize = edit
+        .files()
+        .iter()
+        .map(|uri| edit.edits_of(uri).len())
+        .sum();
+    RenameSummary { files, places }
+}
+
+/// The name of a file, as the summary says it.
+fn name_of(uri: &str) -> String {
+    match codeweaver_lsp::protocol::uri_to_path(uri) {
+        Some(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string()),
+        None => uri.to_owned(),
+    }
+}
 
 /// The box that asks for the new name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -269,6 +323,7 @@ pub fn word_at_caret(buffer: &Buffer, caret: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codeweaver_lsp::protocol::{Position, Range, TextEdit};
 
     #[test]
     fn the_name_under_the_caret_is_found() {
@@ -374,5 +429,64 @@ mod tests {
         assert!(box_.handle_key(&Key::<&str>::Named(NamedKey::Space), None, false));
         assert_eq!(box_.text(), "value ");
         assert_eq!(box_.caret(), 6);
+    }
+
+    /// A change that renames a thing in two files.
+    fn a_rename() -> WorkspaceEdit {
+        let mut edit = WorkspaceEdit::default();
+        edit.changes.insert(
+            "file:///C:/work/one.rs".to_owned(),
+            vec![TextEdit {
+                range: Range {
+                    start: Position::new(0, 0),
+                    end: Position::new(0, 1),
+                },
+                new_text: "two".to_owned(),
+            }],
+        );
+        edit.changes.insert(
+            "file:///C:/work/two.rs".to_owned(),
+            vec![
+                TextEdit {
+                    range: Range {
+                        start: Position::new(2, 0),
+                        end: Position::new(2, 1),
+                    },
+                    new_text: "two".to_owned(),
+                },
+                TextEdit {
+                    range: Range {
+                        start: Position::new(5, 0),
+                        end: Position::new(5, 1),
+                    },
+                    new_text: "two".to_owned(),
+                },
+            ],
+        );
+        edit
+    }
+
+    #[test]
+    fn a_summary_says_which_files_change_and_how_many_places() {
+        let summary = summary_of(&a_rename());
+        assert_eq!(summary.files, vec!["one.rs".to_owned(), "two.rs".to_owned()]);
+        assert_eq!(summary.places, 3);
+    }
+
+    #[test]
+    fn a_summary_says_what_is_about_to_happen() {
+        let summary = summary_of(&a_rename());
+        let said = summary.say("one", "two");
+        assert!(said.contains("one"), "got {said}");
+        assert!(said.contains("two"), "got {said}");
+        assert!(said.contains("2 个文件"), "got {said}");
+        assert!(said.contains("3 处"), "got {said}");
+    }
+
+    #[test]
+    fn a_summary_of_nothing_says_that_there_is_nothing() {
+        let summary = summary_of(&WorkspaceEdit::default());
+        assert_eq!(summary.places, 0);
+        assert!(summary.say("one", "two").contains("没有地方"), "got a summary");
     }
 }

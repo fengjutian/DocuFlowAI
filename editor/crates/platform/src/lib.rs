@@ -28,6 +28,7 @@ mod lsp;
 mod minimap;
 mod multicursor;
 mod pane;
+mod panes;
 mod paths;
 mod rename;
 mod search;
@@ -83,8 +84,9 @@ use find::{FindBar, FindField};
 use git::{GitAsking, GitBox, GitPanel, GitStatus, GitView};
 use groups::Groups;
 use input::TextInputState;
-use layout::{ColumnLayout, WindowLayout, SEPARATOR};
+use layout::{ColumnLayout, WindowLayout};
 use pane::EditorPane;
+use panes::Axis;
 use rename::RenameBox;
 use search::{SearchCommand, SearchPanel};
 use session::Session;
@@ -230,7 +232,12 @@ pub struct NativeApplication {
     /// whether a session is running or not.
     breakpoints: Breakpoints,
     /// The box that asks for the condition of a breakpoint, when it is open.
-    breakpoint_condition: Option<CommandBox>,
+    breakpoint_box: Option<CommandBox>,
+    /// What the box that asks about a breakpoint is asking.
+    ///
+    /// The box asks one thing at a time: the condition that has to be true,
+    /// or the number of the hit that stops the program.
+    breakpoint_question: BreakpointQuestion,
     /// The box that asks for an expression to be worked out, when it is open.
     debug_expression: Option<CommandBox>,
     /// The console of the debugger, when it is open.
@@ -246,7 +253,7 @@ pub struct NativeApplication {
     /// "take me to that place in the code".
     last_frame_click: Option<(usize, Instant)>,
     /// The line the box that asks for a condition is about.
-    breakpoint_condition_line: Option<u32>,
+    breakpoint_box_line: Option<u32>,
     /// The tabs that are open.
     tabs: TabBar,
     /// The pane of every tab, in the order of the tabs.
@@ -291,6 +298,24 @@ pub struct NativeApplication {
     /// comes back for a text that has changed since then is not put into the
     /// buffer.
     formatting: Option<u64>,
+    /// The on-type formatting request that is on its way, and the version of
+    /// the text it is about.
+    ///
+    /// It is the same rule as the formatting request above: an answer that
+    /// comes back for a text that has changed since then is not put into the
+    /// buffer.
+    on_type_formatting: Option<u64>,
+    /// Whether the server said that it does not format on type.
+    ///
+    /// A server that cannot do this is asked once, and after that it is not
+    /// asked again: a server that cannot do a thing should not be troubled
+    /// with it at every key stroke.
+    on_type_off: bool,
+    /// The prepare-rename request that is on its way, and the version of the
+    /// text it is about.
+    preparing_rename: Option<PrepareRename>,
+    /// The rename that waits for the user to say yes.
+    rename_preview: Option<RenamePreview>,
     /// The box that asks for the new name, when it is open.
     rename_box: Option<RenameBox>,
     /// The box that asks for a command, when it is open.
@@ -421,7 +446,43 @@ struct PendingConflict {
     choices: Vec<codeweaver_diff::Choice>,
 }
 
+/// What the box that asks about a breakpoint is asking.
+///
+/// A breakpoint has two things to say about it, and they are not the same
+/// thing: a **condition** says *what* has to be true for the program to stop
+/// there, and a **hit condition** says *which time* it stops there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BreakpointQuestion {
+    /// The condition that has to be true for the program to stop there.
+    Condition,
+    /// How many times the line has to be reached before the program stops there.
+    HitCondition,
+}
+
+impl BreakpointQuestion {
+    /// The title of the box that asks this.
+    fn title(self) -> &'static str {
+        match self {
+            BreakpointQuestion::Condition => "断点条件",
+            BreakpointQuestion::HitCondition => "第几次命中才停",
+        }
+    }
+
+    /// What the box says about what to write in it.
+    fn says(self) -> &'static str {
+        match self {
+            BreakpointQuestion::Condition => {
+                "写条件，回车记住；空的表示每次都停；Esc 取消"
+            }
+            BreakpointQuestion::HitCondition => {
+                "写第几次命中才停（比如 3），回车记住；空的表示每次都停；Esc 取消"
+            }
+        }
+    }
+}
+
 /// A rename request that is on its way.
+#[derive(Clone, Debug)]
 struct RenameRequest {
     /// The file the request is about.
     ///
@@ -432,6 +493,30 @@ struct RenameRequest {
     version: u64,
     /// The name the user asked for.
     new_name: String,
+    /// The name the thing has now.
+    old_name: String,
+}
+
+/// A prepare-rename request that is on its way.
+struct PrepareRename {
+    /// The file the request is about.
+    uri: String,
+    /// The version of the text the request was made for.
+    version: u64,
+}
+
+/// A rename that waits for the user to say yes.
+///
+/// Nothing is changed until the user says so: a rename that touches thirty
+/// places in six files is not something that happens because a key was
+/// pressed.
+struct RenamePreview {
+    /// The changes the server wants to make.
+    edit: WorkspaceEdit,
+    /// The request the changes came from.
+    request: RenameRequest,
+    /// What the user is told about it.
+    summary: rename::RenameSummary,
 }
 
 /// What came of a change that was put into the files.
@@ -686,12 +771,13 @@ impl NativeApplication {
             debug_adapter: None,
             debug: None,
             breakpoints: Breakpoints::default(),
-            breakpoint_condition: None,
+            breakpoint_box: None,
+            breakpoint_question: BreakpointQuestion::Condition,
             debug_expression: None,
             console: None,
             launch_picker: None,
             last_frame_click: None,
-            breakpoint_condition_line: None,
+            breakpoint_box_line: None,
             tabs,
             panes,
             groups,
@@ -703,6 +789,10 @@ impl NativeApplication {
             prompt: None,
             settings: None,
             formatting: None,
+            on_type_formatting: None,
+            on_type_off: false,
+            preparing_rename: None,
+            rename_preview: None,
             rename_box: None,
             command_box: None,
             commands,
@@ -1000,17 +1090,40 @@ impl NativeApplication {
     /// The new column shows a file of its own: a column has its own tabs,
     /// and the tabs of one column are not the tabs of the other. The column
     /// that opens becomes the one that has the keyboard.
+    ///
+    /// The new column takes the second half of the place the active column
+    /// had: the active column keeps the first half and stays where it was.
     fn split_right(&mut self) {
+        self.split_the_window(Axis::Side);
+    }
+
+    /// Opens a column **under** the active one.
+    ///
+    /// The column that opens has its own strip of tabs, its own line numbers
+    /// and its own text: it is an editor of its own, under the other one.
+    fn split_down(&mut self) {
+        self.split_the_window(Axis::Stacked);
+    }
+
+    /// Divides the active column in two, and opens a file of its own in the
+    /// new one.
+    fn split_the_window(&mut self, axis: Axis) {
         let tab = self.tabs.open_scratch("untitled");
         let index = self.tabs.len() - 1;
         self.panes.push(EditorPane::scratch(tab, None));
-        self.groups.split(index);
+        match axis {
+            Axis::Side => self.groups.split(index),
+            Axis::Stacked => self.groups.split_down(index),
+        };
         // The path above the text is the path of the file that was just
         // opened.
         self.refresh_crumbs_of(index);
         // The file that is opened is drawn at the size the window has.
         self.apply_the_zoom();
-        self.status = Some(format!("窗口分成了 {} 栏", self.groups.len()));
+        self.status = Some(match axis {
+            Axis::Side => format!("窗口分成了 {} 栏", self.groups.len()),
+            Axis::Stacked => format!("窗口上下分成了两块（{} 栏）", self.groups.len()),
+        });
         self.save_session();
     }
 
@@ -1044,6 +1157,7 @@ impl NativeApplication {
             }
         }
         let mut columns = Vec::new();
+        let mut kept: Vec<bool> = Vec::new();
         let mut active = 0;
         for column in 0..self.groups.len() {
             let tabs: Vec<usize> = self
@@ -1053,8 +1167,12 @@ impl NativeApplication {
                 .filter_map(|tab| places.get(*tab).copied().flatten())
                 .collect();
             if tabs.is_empty() {
+                // A column that shows nothing is not put back. The shape
+                // leaves it out too, and its brother takes its place.
+                kept.push(false);
                 continue;
             }
+            kept.push(true);
             let front = self
                 .groups
                 .front_of(column)
@@ -1066,6 +1184,7 @@ impl NativeApplication {
             }
             columns.push(session::Column { tabs, front });
         }
+        let shape = self.groups.shape().pruned(&kept);
         let workspace = self
             .open_workspace
             .as_ref()
@@ -1075,6 +1194,7 @@ impl NativeApplication {
             files,
             columns,
             active,
+            shape,
         }
     }
 
@@ -1145,7 +1265,13 @@ impl NativeApplication {
                 columns.push((tabs, front));
             }
             if !columns.is_empty() {
-                self.groups = Groups::from_columns(&columns, session.active);
+                // The shape says which column was beside which, and which one
+                // was under which. A session that says nothing about it is put
+                // back as a row of columns.
+                self.groups = match session.shape.clone() {
+                    Some(shape) => Groups::from_shape(shape, &columns, session.active),
+                    None => Groups::from_columns(&columns, session.active),
+                };
             }
         }
         if self.panes.is_empty() {
@@ -3070,6 +3196,104 @@ impl NativeApplication {
             }
         }
 
+        // The answers of the on-type formatting are put into the buffer. The
+        // edits of one answer are one change of the document.
+        let on_type = match self.server.as_ref() {
+            Some(server) => server.drain_on_type_formattings(),
+            None => Vec::new(),
+        };
+        for answer in on_type {
+            match answer {
+                Ok(edits) => {
+                    // The answer is only about the text that was there when
+                    // it was asked for. A text that changed in the meantime
+                    // is a different text, and the edits do not fit it.
+                    let Some(sent_at) = self.on_type_formatting.take() else {
+                        continue;
+                    };
+                    if self.apply_on_type_formatting(edits, sent_at) {
+                        changed = true;
+                    }
+                }
+                Err(error) => {
+                    self.on_type_formatting = None;
+                    eprintln!("could not format on type: {error}");
+                    // The server does not do this. It is said once, and the
+                    // server is not asked again.
+                    self.on_type_off = true;
+                    self.status = Some(format!("这个语言服务器不支持打完就格式化：{error}"));
+                    changed = true;
+                }
+            }
+        }
+
+        // The prepare-rename answers say whether the place of the caret can
+        // be renamed, and which part of it is the thing to rename.
+        let prepared = match self.server.as_ref() {
+            Some(server) => server.drain_prepare_renames(),
+            None => Vec::new(),
+        };
+        for answer in prepared {
+            let Some(request) = self.preparing_rename.take() else {
+                continue;
+            };
+            if request.version != self.panes[front_tab(&self.groups)].editor.version() {
+                self.status = Some("文件在问的时候变了，没有重命名".to_owned());
+                changed = true;
+                continue;
+            }
+            if self.panes[front_tab(&self.groups)].document_uri.as_deref() != Some(request.uri.as_str())
+            {
+                // The question was about another file: the answer does not
+                // belong to what is on screen.
+                self.status = Some("问的不是现在这个文件，没有重命名".to_owned());
+                changed = true;
+                continue;
+            }
+            match answer {
+                Ok(Some(range)) => {
+                    // The server says which range is the thing to rename.
+                    let name = {
+                        let buffer = self.panes[front_tab(&self.groups)].editor.buffer();
+                        match (
+                            lsp::offset_of(buffer, range.start),
+                            lsp::offset_of(buffer, range.end),
+                        ) {
+                            (Some(start), Some(end)) if start < end => Some((
+                                start,
+                                buffer.slice(TextOffset(start)..TextOffset(end)).to_owned(),
+                            )),
+                            _ => None,
+                        }
+                    };
+                    match name {
+                        Some((start, name)) => {
+                            self.rename_box = Some(RenameBox::new(name, start));
+                            self.take_the_keyboard_from_the_terminal();
+                            self.status = Some("输入新名字，回车确认，Esc 取消".to_owned());
+                        }
+                        None => {
+                            self.status = Some("这里不能重命名".to_owned());
+                        }
+                    }
+                    changed = true;
+                }
+                Ok(None) => {
+                    self.status = Some("这里不能重命名".to_owned());
+                    changed = true;
+                }
+                Err(error) => {
+                    eprintln!("could not ask the server whether the place can be renamed: {error}");
+                    // The editor falls back to what it can do by itself, and
+                    // the reason the server could not be asked is said.
+                    self.open_the_rename_box_at_the_caret(Some(&format!(
+                        "问服务器能不能重命名失败：{error}；按本地判断"
+                    )));
+                    changed = true;
+                }
+            }
+        }
+
         // The code actions the server offers open the list of the things it
         // can do about the place of the caret. Nothing is changed before the
         // user has picked one.
@@ -3687,6 +3911,101 @@ impl NativeApplication {
         true
     }
 
+    /// Asks the server to format the line, when a character was typed that the
+    /// server wants to hear about.
+    ///
+    /// The server says which characters it wants to hear about, and the
+    /// editor asks about those and about nothing else: guessing would change
+    /// the text of the document for nothing. A server that does not do this
+    /// is asked once, and after that it is not asked again.
+    fn format_on_type(&mut self, typed: &str) {
+        if self.on_type_off {
+            return;
+        }
+        if self.on_type_formatting.is_some() {
+            // A request is on its way. Its answer is about a text that has
+            // changed since it was asked, and it will not be put in, so
+            // asking again would only give a second answer that is not used
+            // either.
+            return;
+        }
+        let Some(character) = typed.chars().last() else {
+            return;
+        };
+        let Some(uri) = self.panes[front_tab(&self.groups)].document_uri.clone() else {
+            // A file with no server has nothing to ask.
+            return;
+        };
+        let outcome = self.server.as_ref().map(|server| {
+            if !lsp::wants_on_type(&server.on_type_triggers(), typed) {
+                return None;
+            }
+            let caret = self.panes[front_tab(&self.groups)].editor.caret().0;
+            let position =
+                lsp::position_of(self.panes[front_tab(&self.groups)].editor.buffer(), caret);
+            Some(server.request_on_type_formatting(
+                &uri,
+                position,
+                &character.to_string(),
+                4,
+                true,
+            ))
+        });
+        let Some(Some(result)) = outcome else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                // The version is the version of the text the request is
+                // about: an answer that comes back for a text that has
+                // changed since then does not fit the text that is there now.
+                self.on_type_formatting =
+                    Some(self.panes[front_tab(&self.groups)].editor.version());
+            }
+            Err(error) => {
+                eprintln!("could not ask the server to format on type: {error}");
+                // The server does not do this. It is said once, and the
+                // server is not asked again.
+                self.on_type_off = true;
+                self.status = Some(format!("这个语言服务器不支持打完就格式化：{error}"));
+            }
+        }
+    }
+
+    /// Puts the edits of an on-type formatting into the buffer.
+    ///
+    /// The edits are one change of the document: they go in as one
+    /// transaction, so one undo takes the whole thing back. Nothing is said
+    /// when it works: the person is typing, and the text changing is the
+    /// answer.
+    ///
+    /// `sent_at` is the version of the text the request was made about: an
+    /// answer for a text that has changed since then does not fit the text
+    /// that is there now, and it is not put in. That is not a mistake: the
+    /// person simply kept typing.
+    fn apply_on_type_formatting(&mut self, edits: Vec<TextEdit>, sent_at: u64) -> bool {
+        if sent_at != self.panes[front_tab(&self.groups)].editor.version() {
+            return false;
+        }
+        let Some(changes) =
+            lsp::formatting_changes(self.panes[front_tab(&self.groups)].editor.buffer(), &edits)
+        else {
+            self.status = Some("打完就格式化的结果对不上这个文件，没有改".to_owned());
+            return false;
+        };
+        if changes.is_empty() {
+            return false;
+        }
+        if let Err(error) = self.panes[front_tab(&self.groups)].editor.replace_edits(changes) {
+            eprintln!("could not put the on-type formatting in: {error}");
+            self.status = Some(format!("打完就格式化的结果写不进去：{error}"));
+            return false;
+        }
+        self.sync_dirty_flags();
+        self.tell_server_about_the_change();
+        true
+    }
+
     /// Handles the key that asks the language server what it offers to do
     /// about the place of the caret.
     ///
@@ -4013,13 +4332,67 @@ impl NativeApplication {
     ///
     /// The box starts with the name that is under the caret, so that the
     /// usual case is a change of a few letters.
+    ///
+    /// When the server can say whether the place of the caret can be renamed,
+    /// it is asked first: the word under the caret is not always the thing
+    /// that can be renamed, and the server knows that better than the editor
+    /// does.
     fn open_rename_box(&mut self) {
         if self.server.is_none() {
             self.status = Some("没有语言服务器，重命名不了".to_owned());
             return;
         }
+        let Some(uri) = self.panes[front_tab(&self.groups)].document_uri.clone() else {
+            self.status = Some("这个文件没有语言服务器，重命名不了".to_owned());
+            return;
+        };
+        let supports = self
+            .server
+            .as_ref()
+            .map(|server| server.supports_prepare_rename())
+            .unwrap_or(false);
+        if supports {
+            let caret = self.panes[front_tab(&self.groups)].editor.caret().0;
+            let position =
+                lsp::position_of(self.panes[front_tab(&self.groups)].editor.buffer(), caret);
+            let outcome = self
+                .server
+                .as_ref()
+                .map(|server| server.request_prepare_rename(&uri, position));
+            match outcome {
+                Some(Ok(())) => {
+                    self.preparing_rename = Some(PrepareRename {
+                        uri,
+                        version: self.panes[front_tab(&self.groups)].editor.version(),
+                    });
+                    self.status = Some("正在问服务器这里能不能重命名…".to_owned());
+                    return;
+                }
+                Some(Err(error)) => {
+                    eprintln!("could not ask the server whether the place can be renamed: {error}");
+                    // The editor falls back to what it can do by itself, and
+                    // the reason the server could not be asked is said.
+                    self.open_the_rename_box_at_the_caret(Some(&format!(
+                        "问服务器能不能重命名失败：{error}；按本地判断"
+                    )));
+                    return;
+                }
+                None => {}
+            }
+        }
+        // The server cannot say what it thinks: the editor uses the name
+        // that is under the caret.
+        self.open_the_rename_box_at_the_caret(None);
+    }
+
+    /// Opens the box with the name that is under the caret.
+    ///
+    /// `note` is said before the rest, when there is something to say about
+    /// why the editor is doing this by itself.
+    fn open_the_rename_box_at_the_caret(&mut self, note: Option<&str>) {
         let caret = self.panes[front_tab(&self.groups)].editor.caret().0;
-        let Some((start, end)) = rename::word_at_caret(self.panes[front_tab(&self.groups)].editor.buffer(), caret)
+        let Some((start, end)) =
+            rename::word_at_caret(self.panes[front_tab(&self.groups)].editor.buffer(), caret)
         else {
             self.status = Some("光标处没有可以重命名的名字".to_owned());
             return;
@@ -4031,7 +4404,11 @@ impl NativeApplication {
             .to_owned();
         self.rename_box = Some(RenameBox::new(name, start));
         self.take_the_keyboard_from_the_terminal();
-        self.status = Some("输入新名字，回车确认，Esc 取消".to_owned());
+        let mut status = String::from("输入新名字，回车确认，Esc 取消");
+        if let Some(note) = note {
+            status = format!("{note}；{status}");
+        }
+        self.status = Some(status);
     }
 
     /// Gives a key to the box that asks for the new name.
@@ -4107,6 +4484,7 @@ impl NativeApplication {
                     uri,
                     version: self.panes[front_tab(&self.groups)].editor.version(),
                     new_name,
+                    old_name: rename.original().to_owned(),
                 });
                 self.status = Some("正在重命名…".to_owned());
             }
@@ -4118,7 +4496,60 @@ impl NativeApplication {
         }
     }
 
-    /// Puts the edits of a rename answer where they belong.
+    /// Looks at what a rename is about to change, and waits for the user.
+    ///
+    /// Nothing is changed until the user says yes: the answer of the server
+    /// may touch many places in many files, and that is not something that
+    /// happens because a key was pressed.
+    ///
+    /// Returns whether there is something to wait for.
+    fn apply_rename(&mut self, edit: WorkspaceEdit, request: &RenameRequest) -> bool {
+        if request.version != self.panes[front_tab(&self.groups)].editor.version() {
+            self.status = Some("文件在重命名期间变了，重命名的结果没有用上".to_owned());
+            return false;
+        }
+        let summary = rename::summary_of(&edit);
+        if summary.places == 0 {
+            self.status = Some(format!("没有地方要改成 {}", request.new_name));
+            return false;
+        }
+        let said = summary.say(&request.old_name, &request.new_name);
+        self.rename_preview = Some(RenamePreview {
+            edit,
+            request: request.clone(),
+            summary,
+        });
+        self.status = Some(format!("{said}。回车才改，Esc 取消"));
+        true
+    }
+
+    /// Handles the keys while a rename waits for the user to say yes.
+    ///
+    /// The rename takes every key: nothing may happen behind it that the
+    /// user cannot see.
+    fn handle_rename_preview_key<T: AsRef<str>>(&mut self, key: &Key<T>) -> bool {
+        if self.rename_preview.is_none() {
+            return false;
+        }
+        match key {
+            Key::Named(NamedKey::Enter) => {
+                let Some(preview) = self.rename_preview.take() else {
+                    return true;
+                };
+                self.apply_the_renaming(preview);
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.rename_preview = None;
+                self.status = Some("取消了重命名".to_owned());
+            }
+            _ => {
+                self.status = Some("回车才改，Esc 取消".to_owned());
+            }
+        }
+        true
+    }
+
+    /// Makes the changes of a rename that the user has agreed to.
     ///
     /// The edits of one file are one change of that file: they go in as one
     /// transaction, so one undo takes the whole renaming back.
@@ -4126,30 +4557,34 @@ impl NativeApplication {
     /// A file that is not open in the editor is written to disk through the
     /// workspace service, which refuses to overwrite a file that changed
     /// behind the editor's back.
-    ///
-    /// Returns whether anything changed.
-    /// Puts the edits of a rename answer where they belong.
-    ///
-    /// The edits of one file are one change of that file: they go in as one
-    /// transaction, so one undo takes the whole renaming back.
-    ///
-    /// Returns whether anything changed.
-    fn apply_rename(&mut self, edit: WorkspaceEdit, request: &RenameRequest) -> bool {
-        let outcome = self.apply_workspace_edit(&edit, &request.uri, request.version, "重命名");
+    fn apply_the_renaming(&mut self, preview: RenamePreview) {
+        let outcome = self.apply_workspace_edit(
+            &preview.edit,
+            &preview.request.uri,
+            preview.request.version,
+            "重命名",
+        );
         let Some(reason) = outcome.reason else {
-            let mut message = format!("已重命名为 {}", request.new_name);
-            if outcome.files > 1 {
-                message.push_str(&format!("（改了 {} 个文件", outcome.files));
-                if outcome.written > 0 {
-                    message.push_str(&format!("，其中 {} 个不在编辑器里，已写入磁盘", outcome.written));
-                }
-                message.push('）');
+            if !outcome.changed {
+                self.status = Some("没有地方真的被改".to_owned());
+                return;
             }
+            let mut message = format!("已重命名为 {}", preview.request.new_name);
+            message.push_str(&format!("（改了 {} 处", preview.summary.places));
+            if outcome.files > 1 {
+                message.push_str(&format!("，分布在 {} 个文件里", outcome.files));
+            }
+            if outcome.written > 0 {
+                message.push_str(&format!(
+                    "，其中 {} 个不在编辑器里，已写入磁盘",
+                    outcome.written
+                ));
+            }
+            message.push('）');
             self.status = Some(message);
-            return outcome.changed;
+            return;
         };
         self.status = Some(reason);
-        false
     }
 
     /// Puts the edits of a change where they belong.
@@ -4532,6 +4967,7 @@ impl NativeApplication {
             .map(|line| BreakpointMark {
                 line,
                 conditional: conditions.contains_key(&line),
+                hit_count: self.breakpoints.hit_count_of(uri, line),
             })
             .collect()
     }
@@ -4546,7 +4982,7 @@ impl NativeApplication {
             size,
             self.bottom_panel_height(),
             self.sidebar.is_open(),
-            self.groups.len(),
+            self.groups.shape(),
         )
     }
 
@@ -4581,11 +5017,16 @@ impl NativeApplication {
         let (line, column) = self.caret_position();
         // A window that is split says which of its columns has the keyboard.
         let columns = self.groups.len();
-        let place = if columns > 1 {
+        let mut place = if columns > 1 {
             format!(" · 栏 {}/{}", self.groups.active() + 1, columns)
         } else {
             String::new()
         };
+        // A window that is divided downwards says so: the columns are not all
+        // in one row, and the number alone does not say that.
+        if self.groups.has_stacked() {
+            place.push_str(" · 上下分栏");
+        }
         // A workspace says which one is open: the tree of files is its tree.
         // The number of its folders is said too: the folders are what the
         // workspace is made of, and they can be added and taken out.
@@ -4972,12 +5413,13 @@ impl NativeApplication {
     /// person does not know which one he is typing into.
     fn a_modal_is_open(&self) -> bool {
         self.rename_box.is_some()
+            || self.rename_preview.is_some()
             || self.command_box.is_some()
             || self.palette.is_some()
             || self.developer.is_some()
             || self.search.is_some()
             || self.symbol_panel.is_some()
-            || self.breakpoint_condition.is_some()
+            || self.breakpoint_box.is_some()
             || self.debug_expression.is_some()
             || self.console.is_some()
             || self.launch_picker.is_some()
@@ -5777,13 +6219,15 @@ impl NativeApplication {
         self.tell_the_adapter_about_the_breakpoints(&uri);
     }
 
-    /// Asks for the condition of the breakpoint on the line of the caret.
+    /// Asks about the breakpoint on the line of the caret.
     ///
     /// A condition says what has to be true for the program to stop at that
     /// line: `count > 3` stops the program only when the count is bigger
-    /// than three. An empty condition is no condition: the breakpoint stops
-    /// the program every time it comes to that line.
-    fn ask_for_the_condition_of_the_breakpoint(&mut self) {
+    /// than three. A hit condition says which time it stops there: `3` stops
+    /// the program the third time it comes to that line. An empty answer is
+    /// no answer: the breakpoint stops the program every time it comes to
+    /// that line.
+    fn ask_about_the_breakpoint(&mut self, question: BreakpointQuestion) {
         let Some(uri) = self.uri_of_the_open_file() else {
             self.status = Some("这个文件没有地址，断点放不了".to_owned());
             return;
@@ -5796,16 +6240,21 @@ impl NativeApplication {
             self.status = Some(format!("第 {line} 行还没有断点（F9 先放一个）"));
             return;
         }
-        let mut box_ = CommandBox::titled("断点条件");
-        if let Some(condition) = self.breakpoints.condition_of(&uri, line) {
-            // The condition that is there is put in the box: a condition is
-            // changed by writing it again, not by writing it from nothing.
-            box_.set_text(condition);
+        let mut box_ = CommandBox::titled(question.title());
+        // The answer that is there is put in the box: an answer is changed
+        // by writing it again, not by writing it from nothing.
+        let there = match question {
+            BreakpointQuestion::Condition => self.breakpoints.condition_of(&uri, line),
+            BreakpointQuestion::HitCondition => self.breakpoints.hit_condition_of(&uri, line),
+        };
+        if let Some(text) = there {
+            box_.set_text(text);
         }
         self.take_the_keyboard_from_the_terminal();
-        self.breakpoint_condition = Some(box_);
-        self.breakpoint_condition_line = Some(line);
-        self.status = Some("写条件，回车记住；空的表示每次都停；Esc 取消".to_owned());
+        self.breakpoint_box = Some(box_);
+        self.breakpoint_box_line = Some(line);
+        self.breakpoint_question = question;
+        self.status = Some(question.says().to_owned());
     }
 
     /// The line the caret is on.
@@ -5815,17 +6264,18 @@ impl NativeApplication {
         Some(line as u32)
     }
 
-    /// Handles the keys of the box that asks for the condition.
+    /// Handles the keys of the box that asks about a breakpoint.
     ///
-    /// Ctrl+F9 opens the box. While the box is open it takes every key: a
-    /// condition that is typed into the document is not a condition.
-    fn handle_breakpoint_condition_key<T: AsRef<str>>(
+    /// Ctrl+F9 opens the box for the condition, Ctrl+Shift+F9 for the hit
+    /// condition. While the box is open it takes every key: an answer that
+    /// is typed into the document is not an answer.
+    fn handle_breakpoint_box_key<T: AsRef<str>>(
         &mut self,
         key: &Key<T>,
         text: Option<&str>,
     ) -> bool {
-        let Some(mut box_) = self.breakpoint_condition.take() else {
-            // The box is not open: Ctrl+F9 opens it.
+        let Some(mut box_) = self.breakpoint_box.take() else {
+            // The box is not open: the keys open it.
             // A panel that takes every key does not open over another one.
             if self.a_modal_is_open() {
                 return false;
@@ -5833,11 +6283,17 @@ impl NativeApplication {
             if !matches!(key, Key::Named(NamedKey::F9)) {
                 return false;
             }
-            // Ctrl+F9 and not Ctrl+Shift+F9: the shift is another key.
-            if !self.modifiers.control_key() || self.modifiers.shift_key() {
+            if !self.modifiers.control_key() {
                 return false;
             }
-            self.ask_for_the_condition_of_the_breakpoint();
+            // Ctrl+F9 asks for the condition, Ctrl+Shift+F9 for the hit
+            // condition: the shift is another question.
+            let question = if self.modifiers.shift_key() {
+                BreakpointQuestion::HitCondition
+            } else {
+                BreakpointQuestion::Condition
+            };
+            self.ask_about_the_breakpoint(question);
             return true;
         };
 
@@ -5845,48 +6301,62 @@ impl NativeApplication {
         let mut keep = true;
         match key {
             Key::Named(NamedKey::Escape) => {
-                self.status = Some("没改条件".to_owned());
+                self.status = Some("没改".to_owned());
                 keep = false;
             }
             Key::Named(NamedKey::Enter) => {
                 keep = false;
-                self.set_the_condition_of_the_breakpoint(box_.text());
+                self.set_what_the_breakpoint_answers_to(box_.text());
             }
             _ => {
                 box_.handle_key(key, text, self.modifiers.control_key());
             }
         }
         if keep {
-            self.breakpoint_condition = Some(box_);
+            self.breakpoint_box = Some(box_);
         } else {
-            self.breakpoint_condition_line = None;
+            self.breakpoint_box_line = None;
         }
         true
     }
 
-    /// Remembers the condition that was written.
+    /// Remembers what was written in the box.
     ///
-    /// An empty condition takes the condition away: the breakpoint stops the
+    /// An empty answer takes the answer away: the breakpoint stops the
     /// program every time it comes to that line again.
-    fn set_the_condition_of_the_breakpoint(&mut self, condition: &str) {
+    fn set_what_the_breakpoint_answers_to(&mut self, answer: &str) {
         let Some(uri) = self.uri_of_the_open_file() else {
             self.status = Some("这个文件没有地址，断点放不了".to_owned());
             return;
         };
-        let Some(line) = self.breakpoint_condition_line.take() else {
-            self.status = Some("不知道是哪个断点，条件没记住".to_owned());
+        let Some(line) = self.breakpoint_box_line.take() else {
+            self.status = Some("不知道是哪个断点，没记住".to_owned());
             return;
         };
-        let condition = condition.trim();
-        if condition.is_empty() {
-            self.breakpoints.set_condition(&uri, line, None);
-            self.status = Some(format!("第 {line} 行的条件去掉了，每次都停"));
-        } else {
-            self.breakpoints.set_condition(&uri, line, Some(condition));
-            self.status = Some(format!("第 {line} 行的条件：{condition}"));
+        let question = self.breakpoint_question;
+        let answer = answer.trim();
+        match question {
+            BreakpointQuestion::Condition => {
+                if answer.is_empty() {
+                    self.breakpoints.set_condition(&uri, line, None);
+                    self.status = Some(format!("第 {line} 行的条件去掉了，每次都停"));
+                } else {
+                    self.breakpoints.set_condition(&uri, line, Some(answer));
+                    self.status = Some(format!("第 {line} 行的条件：{answer}"));
+                }
+            }
+            BreakpointQuestion::HitCondition => {
+                if answer.is_empty() {
+                    self.breakpoints.set_hit_condition(&uri, line, None);
+                    self.status = Some(format!("第 {line} 行每次都停了"));
+                } else {
+                    self.breakpoints.set_hit_condition(&uri, line, Some(answer));
+                    self.status = Some(format!("第 {line} 行第 {answer} 次命中才停"));
+                }
+            }
         }
-        // The adapter has to hear about it: a condition it does not know
-        // about is a condition that is not worked out.
+        // The adapter has to hear about it: an answer it does not know
+        // about is an answer that is not worked out.
         self.tell_the_adapter_about_the_breakpoints(&uri);
     }
 
@@ -6000,6 +6470,9 @@ impl NativeApplication {
         match Debugger::start_with(&config, request) {
             Ok(debugger) => {
                 self.debug = Some(debugger);
+                // The counts are of the session: a new session starts the
+                // counting again, even though the breakpoints are still there.
+                self.breakpoints.forget_the_hit_counts();
                 let mut said = format!("调试「{name}」起了，等适配器说准备好了");
                 for line in &warning {
                     said.push_str(&format!("；{line}"));
@@ -6185,7 +6658,22 @@ impl NativeApplication {
         let Some(debug) = self.debug.as_mut() else {
             return false;
         };
-        debug.pump(&breakpoints)
+        let changed = debug.pump(&breakpoints);
+        // The session counts the hits: the adapter says which breakpoints the
+        // program stopped at, and the session keeps the count of each of them.
+        // The counts are put where the window can show them.
+        let counts: Vec<(String, u32, u64)> = debug
+            .hit_counts()
+            .iter()
+            .map(|((path, line), count)| (path.clone(), *line, *count))
+            .collect();
+        for (path, line, count) in counts {
+            let Some(uri) = codeweaver_lsp::protocol::file_uri(std::path::Path::new(&path)) else {
+                continue;
+            };
+            self.breakpoints.set_hit_count(&uri, line, count);
+        }
+        changed
     }
 
     /// Opens the panel that lists the commands.
@@ -6483,6 +6971,7 @@ impl NativeApplication {
                 self.say_the_size();
             }
             "view.splitRight" => self.split_right(),
+            "view.splitDown" => self.split_down(),
             "workbench.save" => {
                 if let Some(tab) = self.tabs.active().map(|tab| tab.id) {
                     self.save_tab(tab);
@@ -7313,6 +7802,7 @@ impl ApplicationHandler for NativeApplication {
                     Ime::Commit(text) => {
                         // While the find bar is open, the composed text goes
                         // into the bar instead of the document.
+                        let mut into_the_document = false;
                         if let Some(find) = self.find.as_mut() {
                             find.type_text(&self.panes[front_tab(&self.groups)].editor, &text);
                         } else if let Some(rename) = self.rename_box.as_mut() {
@@ -7323,7 +7813,7 @@ impl ApplicationHandler for NativeApplication {
                             command.type_text(&text);
                         } else if let Some(palette) = self.palette.as_mut() {
                             palette.type_text(&text);
-                        } else if let Some(condition) = self.breakpoint_condition.as_mut() {
+                        } else if let Some(condition) = self.breakpoint_box.as_mut() {
                             condition.type_text(&text);
                         } else if let Some(expression) = self.debug_expression.as_mut() {
                             expression.type_text(&text);
@@ -7335,6 +7825,16 @@ impl ApplicationHandler for NativeApplication {
                             terminal.type_text(&text);
                         } else if let Err(error) = self.panes[front_tab(&self.groups)].editor.insert(&text) {
                             eprintln!("failed to commit IME text: {error}");
+                        } else {
+                            into_the_document = true;
+                        }
+                        if into_the_document {
+                            // The composed text is text of the document, so
+                            // the server hears about it, and it may be asked
+                            // to arrange it again.
+                            self.tell_server_about_the_change();
+                            self.sync_dirty_flags();
+                            self.format_on_type(&text);
                         }
                         self.input.finish_commit();
                     }
@@ -7468,7 +7968,7 @@ impl ApplicationHandler for NativeApplication {
                 // Ctrl+F9 asks for the condition of the breakpoint on the
                 // line of the caret. While the box is open it takes every
                 // key.
-                if self.handle_breakpoint_condition_key(&event.logical_key.as_ref(), event.text.as_deref())
+                if self.handle_breakpoint_box_key(&event.logical_key.as_ref(), event.text.as_deref())
                 {
                     window.request_redraw();
                     return;
@@ -7522,6 +8022,13 @@ impl ApplicationHandler for NativeApplication {
                     window.request_redraw();
                     return;
                 }
+                // A rename that waits for the user to say yes takes every
+                // key: nothing may happen behind it that the user cannot
+                // see.
+                if self.handle_rename_preview_key(&event.logical_key.as_ref()) {
+                    window.request_redraw();
+                    return;
+                }
                 // While the box that asks for the new name is open, the keys
                 // go to it.
                 if self.handle_rename_box_key(&event.logical_key.as_ref(), event.text.as_deref()) {
@@ -7552,6 +8059,11 @@ impl ApplicationHandler for NativeApplication {
                 // The layout is measured from the text on screen, so it has
                 // to be current before the caret is moved.
                 self.rebuild_layout(scale_factor);
+                // The text that was typed is kept aside: the server may want
+                // the text to be arranged again as it is typed, and it may
+                // only be asked about that after it has heard about the new
+                // text.
+                let mut typed: Option<String> = None;
                 let result = match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Backspace) => self.panes[front_tab(&self.groups)].editor.backspace(),
                     Key::Named(NamedKey::Delete) => self.panes[front_tab(&self.groups)].editor.delete_forward(),
@@ -7641,7 +8153,13 @@ impl ApplicationHandler for NativeApplication {
                         && let Some(text) = event.text
                         && !text.chars().any(char::is_control) =>
                     {
-                        self.panes[front_tab(&self.groups)].editor.insert(&text)
+                        let outcome = self.panes[front_tab(&self.groups)].editor.insert(&text);
+                        if outcome.is_ok() {
+                            // Only text that really went in is text the
+                            // server may be asked about.
+                            typed = Some(text.to_string());
+                        }
+                        outcome
                     }
                     _ => Ok(()),
                 };
@@ -7655,6 +8173,11 @@ impl ApplicationHandler for NativeApplication {
                 self.tell_server_about_the_change();
                 // The tab now says that it has changes that are not on disk.
                 self.sync_dirty_flags();
+                // The server has heard about the new text, and only now it is
+                // asked to arrange it again.
+                if let Some(text) = typed.as_deref() {
+                    self.format_on_type(text);
+                }
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
@@ -7780,7 +8303,7 @@ impl ApplicationHandler for NativeApplication {
                         commit: self.commit_box.as_ref(),
                         git_box: self.git_box.as_ref(),
                         command: self.command_box.as_ref().map(|box_| box_.field()),
-                        condition: self.breakpoint_condition.as_ref().map(|box_| box_.field()),
+                        breakpoint_box: self.breakpoint_box.as_ref().map(|box_| box_.field()),
                         expression: self.debug_expression.as_ref().map(|box_| box_.field()),
                         add_folder: self.add_folder_box.as_ref(),
                         remove_root: self.remove_root_box.as_ref(),
@@ -7951,8 +8474,8 @@ struct Chrome<'a> {
     git_box: Option<&'a GitBox>,
     /// The box that asks for a command, when it is open.
     command: Option<&'a RenameBox>,
-    /// The box that asks for the condition of a breakpoint, when it is open.
-    condition: Option<&'a RenameBox>,
+    /// The box that asks about a breakpoint, when it is open.
+    breakpoint_box: Option<&'a RenameBox>,
     /// The box that asks for an expression, when it is open.
     expression: Option<&'a RenameBox>,
     /// The box that asks for the path of the folder to add to the workspace.
@@ -8207,6 +8730,34 @@ fn push_the_text_of_a_column(
                 colour,
                 layout.gutter,
             );
+            // How many times the program has stopped at this breakpoint is
+            // said next to it: a breakpoint that was hit three times is not
+            // the same as one that was never hit.
+            if let Some(count) = mark.hit_count {
+                // The number is short: the strip with the line numbers is
+                // narrow, and a long number would lie on the numbers.
+                let text = if count >= 100 {
+                    "×99+".to_owned()
+                } else {
+                    format!("×{count}")
+                };
+                scene.push_text(
+                    text,
+                    Rect::new(
+                        layout.gutter.origin.x + 13.0,
+                        body.origin.y + y + 2.0,
+                        14.0,
+                        14.0,
+                    ),
+                    TextStyle {
+                        clip: layout.gutter,
+                        color: Color::rgb(0.90, 0.58, 0.48),
+                        font_size: 10.0,
+                        line_height: 14.0,
+                        family: TextFamily::SansSerif,
+                    },
+                );
+            }
         }
     }
 }
@@ -8364,7 +8915,10 @@ fn build_scene(
             let Some(place) = layout.columns.get(index) else {
                 continue;
             };
-            let Some(pane) = panes.get_mut(column.tab) else {
+            let Some(tab) = column.tab else {
+                continue;
+            };
+            let Some(pane) = panes.get_mut(tab) else {
                 continue;
             };
             let overlay = if index == active_column {
@@ -8392,15 +8946,13 @@ fn build_scene(
                 input,
                 &mut measurer,
             );
-            // The line between two columns: the eye needs to know where one
-            // column ends and the other begins.
-            if index > 0 {
-                scene.push_quad(
-                    Rect::new(place.column.origin.x - SEPARATOR, 0.0, SEPARATOR, size.height),
-                    Color::rgb(0.16, 0.18, 0.22),
-                    viewport,
-                );
-            }
+        }
+        // The lines between the columns: the eye needs to know where one
+        // column ends and the other begins. A line between two columns side
+        // by side is vertical; a line between a column and the one under it
+        // is horizontal.
+        for line in &layout.separators {
+            scene.push_quad(*line, Color::rgb(0.16, 0.18, 0.22), viewport);
         }
     }
 
@@ -8464,7 +9016,7 @@ fn build_scene(
         chrome
             .rename
             .or(chrome.command)
-            .or(chrome.condition)
+            .or(chrome.breakpoint_box)
             .or(chrome.expression)
             .or(chrome.git_box.map(|box_| &box_.input))
             .or(chrome.add_folder),
@@ -8483,7 +9035,7 @@ fn build_scene(
 
     // The list of completions floats under the caret. It belongs to the column
     // that has the keyboard: the caret is in that column.
-    let active_tab = columns.get(active_column).map(|column| column.tab);
+    let active_tab = columns.get(active_column).and_then(|column| column.tab);
     if let Some(popup) = chrome.completion
         && let Some(tab) = active_tab
         && let Some(pane) = panes.get_mut(tab)
@@ -9447,6 +9999,7 @@ mod tests {
     use super::*;
     use std::fs;
 
+    use crate::panes::Shape;
     use crate::testing::{scratch, scratch_dir, scratch_project, scratch_project_without_build};
     use codeweaver_lsp::protocol::CodeAction;
     use codeweaver_text::TextOffset;
@@ -9668,7 +10221,7 @@ mod tests {
     #[test]
     fn clicking_an_activity_picks_the_section_of_the_side_bar() {
         let mut app = NativeApplication::new(None).expect("the application starts");
-        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 1);
+        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
 
         // The second activity is the search.
         let point = Point { x: 24.0, y: 60.0 };
@@ -9680,7 +10233,7 @@ mod tests {
     #[test]
     fn picking_the_same_activity_again_hides_the_side_bar() {
         let mut app = NativeApplication::new(None).expect("the application starts");
-        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 1);
+        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
 
         // The search is not the section that is on screen: picking it shows
         // it.
@@ -9779,7 +10332,7 @@ mod tests {
         let file = folder.join("main.rs");
         fs::write(&file, "one\ntwo\n").unwrap();
         let mut app = NativeApplication::new(Some(file)).expect("the application starts");
-        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 1);
+        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
 
         let mut measurer = MonospaceMeasurer::new(8.0);
         let strip = breadcrumbs::strip(layout.column(0).expect("there is a column").breadcrumbs, &app.panes[0].crumbs, &mut measurer);
@@ -9815,7 +10368,7 @@ mod tests {
         let file = project.join("main.rs");
         fs::write(&file, "one\ntwo\n").unwrap();
         let mut app = NativeApplication::new(Some(file)).expect("the application starts");
-        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 1);
+        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
 
         let mut measurer = MonospaceMeasurer::new(8.0);
         let strip = breadcrumbs::strip(layout.column(0).expect("there is a column").breadcrumbs, &app.panes[0].crumbs, &mut measurer);
@@ -9867,7 +10420,7 @@ mod tests {
             .collect::<String>();
         fs::write(&file, text).unwrap();
         let mut app = NativeApplication::new(Some(file)).expect("the application starts");
-        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 1);
+        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
 
         // The middle of the map is the middle of the file. The map of a
         // short file does not fill the whole strip, so the middle of the map
@@ -9911,7 +10464,7 @@ mod tests {
         fs::write(&file, "one\ntwo\nthree").unwrap();
         let app = NativeApplication::new(Some(file)).expect("the application starts");
 
-        let window = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 1);
+        let window = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
         let buffer = app.panes[0].editor.buffer();
         let mut measurer = MonospaceMeasurer::new(8.0);
         let text = codeweaver_ui::TextLayout::build(
@@ -10027,7 +10580,7 @@ mod tests {
         app.zoom_path = Some(directory.join("settings.json"));
         app.run_named_command("view.zoomIn");
 
-        let window = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 1);
+        let window = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
         let buffer = app.panes[0].editor.buffer();
         let mut measurer = MonospaceMeasurer::new(8.0);
         let line_height = app.zoom.line_height();
@@ -10251,8 +10804,12 @@ mod tests {
 
     /// An application with a file that is open, and the panel of the symbols
     /// open on it.
-    fn app_with_symbols() -> NativeApplication {
-        let directory = scratch_project("symbol-app");
+    ///
+    /// Every check gets a folder of its own: the scratch folder is emptied
+    /// before it is made, so two checks that share one folder wipe each
+    /// other's files.
+    fn app_with_symbols(name: &str) -> NativeApplication {
+        let directory = scratch_project(name);
         let file = directory.join("main.rs");
         fs::write(&file, "fn first() {}\nfn second() {}\n").unwrap();
         let mut app = NativeApplication::new(Some(file)).expect("the application starts");
@@ -10274,7 +10831,7 @@ mod tests {
 
     #[test]
     fn the_symbol_key_opens_the_panel() {
-        let app = app_with_symbols();
+        let app = app_with_symbols("symbol-app-key");
         assert!(app.symbol_panel.is_some(), "the panel of the symbols is open");
     }
 
@@ -10290,7 +10847,7 @@ mod tests {
 
     #[test]
     fn the_panel_of_the_symbols_takes_the_keys_while_it_is_open() {
-        let mut app = app_with_symbols();
+        let mut app = app_with_symbols("symbol-app-panel-keys");
         assert!(app.handle_symbol_panel_key(&character("s"), Some("s")));
         let panel = app.symbol_panel.as_ref().expect("the panel is open");
         assert_eq!(panel.field().text(), "s");
@@ -10298,7 +10855,7 @@ mod tests {
 
     #[test]
     fn the_escape_key_closes_the_panel_of_the_symbols() {
-        let mut app = app_with_symbols();
+        let mut app = app_with_symbols("symbol-app-escape");
         assert!(app.handle_symbol_panel_key(&named(NamedKey::Escape), None));
         assert!(app.symbol_panel.is_none());
     }
@@ -10318,7 +10875,7 @@ mod tests {
 
     #[test]
     fn the_symbol_is_opened_where_it_is_defined() {
-        let mut app = app_with_symbols();
+        let mut app = app_with_symbols("symbol-app-open");
         wait_for_the_symbols(&mut app);
         for letter in ["s", "e", "c", "o", "n", "d"] {
             app.handle_symbol_panel_key(&character(letter), Some(letter));
@@ -10387,12 +10944,12 @@ mod tests {
         assert_eq!(app.breakpoints.lines_of(&uri), vec![1]);
 
         app.modifiers = ModifiersState::CONTROL;
-        assert!(app.handle_breakpoint_condition_key(&named(NamedKey::F9), None));
+        assert!(app.handle_breakpoint_box_key(&named(NamedKey::F9), None));
         assert!(
-            app.breakpoint_condition.is_some(),
+            app.breakpoint_box.is_some(),
             "the box that asks for the condition is open"
         );
-        assert_eq!(app.breakpoint_condition_line, Some(1));
+        assert_eq!(app.breakpoint_box_line, Some(1));
     }
 
     #[test]
@@ -10402,16 +10959,16 @@ mod tests {
         app.toggle_breakpoint();
 
         app.modifiers = ModifiersState::CONTROL;
-        app.handle_breakpoint_condition_key(&named(NamedKey::F9), None);
+        app.handle_breakpoint_box_key(&named(NamedKey::F9), None);
         app.modifiers = ModifiersState::default();
         for letter in ["c", ">", "3"] {
-            app.handle_breakpoint_condition_key(&character(letter), Some(letter));
+            app.handle_breakpoint_box_key(&character(letter), Some(letter));
         }
-        app.handle_breakpoint_condition_key(&named(NamedKey::Enter), None);
+        app.handle_breakpoint_box_key(&named(NamedKey::Enter), None);
 
         assert_eq!(app.breakpoints.condition_of(&uri, 1), Some("c>3"));
         assert!(
-            app.breakpoint_condition.is_none(),
+            app.breakpoint_box.is_none(),
             "the box is closed"
         );
     }
@@ -10425,16 +10982,16 @@ mod tests {
 
         // The box opens with the condition that is there.
         app.modifiers = ModifiersState::CONTROL;
-        app.handle_breakpoint_condition_key(&named(NamedKey::F9), None);
+        app.handle_breakpoint_box_key(&named(NamedKey::F9), None);
         app.modifiers = ModifiersState::default();
-        let box_ = app.breakpoint_condition.as_ref().expect("the box is there");
+        let box_ = app.breakpoint_box.as_ref().expect("the box is there");
         assert_eq!(box_.text(), "c>3");
 
         // The condition is taken away by erasing it and confirming.
         for _ in 0..3 {
-            app.handle_breakpoint_condition_key(&named(NamedKey::Backspace), None);
+            app.handle_breakpoint_box_key(&named(NamedKey::Backspace), None);
         }
-        app.handle_breakpoint_condition_key(&named(NamedKey::Enter), None);
+        app.handle_breakpoint_box_key(&named(NamedKey::Enter), None);
         assert_eq!(app.breakpoints.condition_of(&uri, 1), None);
         assert_eq!(
             app.breakpoints.lines_of(&uri),
@@ -10447,10 +11004,10 @@ mod tests {
     fn a_line_without_a_breakpoint_has_no_condition_to_ask_for() {
         let mut app = app_with_file("breakpoint-condition-none");
         app.modifiers = ModifiersState::CONTROL;
-        app.handle_breakpoint_condition_key(&named(NamedKey::F9), None);
+        app.handle_breakpoint_box_key(&named(NamedKey::F9), None);
 
         assert!(
-            app.breakpoint_condition.is_none(),
+            app.breakpoint_box.is_none(),
             "there is no box to open"
         );
         assert!(
@@ -11854,6 +12411,107 @@ mod tests {
         assert!(!app.run_the_command_of_the_key(&character("f")));
     }
 
+    #[test]
+    fn the_on_type_answer_goes_into_the_buffer() {
+        let path = scratch("on-type.rs");
+        fs::write(&path, "fn main( ){}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(path.clone())).expect("the application starts");
+        let before = app.editor().version();
+        let edits = vec![TextEdit {
+            range: codeweaver_lsp::protocol::Range {
+                start: codeweaver_lsp::protocol::Position::new(0, 8),
+                end: codeweaver_lsp::protocol::Position::new(0, 11),
+            },
+            new_text: ") {".to_owned(),
+        }];
+
+        assert!(app.apply_on_type_formatting(edits, before), "the text changed");
+        assert_eq!(app.editor().text(), "fn main() {}\n");
+        assert_eq!(
+            app.editor().version(),
+            before + 1,
+            "the edits are one change of the document"
+        );
+        // One undo takes the whole thing back.
+        app.editor_mut().undo().unwrap();
+        assert_eq!(app.editor().text(), "fn main( ){}\n");
+    }
+
+    #[test]
+    fn an_on_type_answer_for_another_text_is_not_put_in() {
+        let path = scratch("on-type-stale.rs");
+        fs::write(&path, "fn main( ){}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(path.clone())).expect("the application starts");
+        let before = app.editor().version();
+        let edits = vec![TextEdit {
+            range: codeweaver_lsp::protocol::Range {
+                start: codeweaver_lsp::protocol::Position::new(0, 8),
+                end: codeweaver_lsp::protocol::Position::new(0, 11),
+            },
+            new_text: ") {".to_owned(),
+        }];
+
+        // The answer is about a text that is not the text that is there:
+        // the person kept typing.
+        assert!(!app.apply_on_type_formatting(edits, before + 1));
+        assert_eq!(app.editor().text(), "fn main( ){}\n", "the text is untouched");
+    }
+
+    #[test]
+    fn a_file_without_a_server_is_not_asked_to_format_on_type() {
+        let path = scratch("on-type-no-server.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(path.clone())).expect("the application starts");
+        app.panes[0].document_uri = Some(codeweaver_lsp::protocol::file_uri(&path));
+
+        app.format_on_type("}");
+        assert!(app.status.is_none(), "the editor must not ask anybody");
+        assert!(
+            app.on_type_formatting.is_none(),
+            "no request may be on its way"
+        );
+        assert_eq!(app.editor().text(), "fn main() {}\n", "the text is untouched");
+    }
+
+    #[test]
+    fn a_server_that_cannot_format_on_type_is_not_asked_again() {
+        let path = scratch("on-type-off.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(path.clone())).expect("the application starts");
+        app.panes[0].document_uri = Some(codeweaver_lsp::protocol::file_uri(&path));
+        // The server has said that it does not do this.
+        app.on_type_off = true;
+
+        app.format_on_type("}");
+        assert!(app.status.is_none(), "the editor must not ask again");
+        assert!(
+            app.on_type_formatting.is_none(),
+            "no request may be on its way"
+        );
+    }
+
+    #[test]
+    fn a_request_that_is_on_its_way_is_not_replaced_by_a_new_one() {
+        let path = scratch("on-type-pending.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(path.clone())).expect("the application starts");
+        app.panes[0].document_uri = Some(codeweaver_lsp::protocol::file_uri(&path));
+        // A request is on its way.
+        app.on_type_formatting = Some(7);
+
+        app.format_on_type("}");
+        assert_eq!(
+            app.on_type_formatting,
+            Some(7),
+            "the request that is on its way is left alone"
+        );
+    }
+
     /// The edits of a rename, in the shape the server answers in.
     fn rename_edit(uri: &str, new_text: &str) -> WorkspaceEdit {
         let mut changes = std::collections::BTreeMap::new();
@@ -11875,7 +12533,7 @@ mod tests {
     }
 
     #[test]
-    fn the_edits_of_a_rename_go_into_the_buffer() {
+    fn a_rename_waits_for_the_user_to_say_yes() {
         let path = scratch("rename.txt");
         fs::write(&path, "fn main() {}\n").unwrap();
 
@@ -11888,11 +12546,20 @@ mod tests {
             uri: uri.clone(),
             version: before,
             new_name: "run".to_owned(),
+            old_name: "main".to_owned(),
         };
         assert!(
             app.apply_rename(rename_edit(&uri, "run"), &request),
-            "the file changed"
+            "the editor waits for the user"
         );
+        assert_eq!(
+            app.editor().text(),
+            "fn main() {}\n",
+            "nothing is changed before the user says yes"
+        );
+
+        // The user says yes.
+        app.handle_rename_preview_key(&named(NamedKey::Enter));
         assert_eq!(app.editor().text(), "fn run() {}\n");
         assert_eq!(
             app.editor().version(),
@@ -11902,6 +12569,145 @@ mod tests {
         // One undo takes the whole renaming back.
         app.editor_mut().undo().unwrap();
         assert_eq!(app.editor().text(), "fn main() {}\n");
+    }
+
+    #[test]
+    fn the_editor_says_what_a_rename_is_about_to_change() {
+        let path = scratch("rename-says.txt");
+        fs::write(&path, "fn main() {}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(path.clone())).expect("the application starts");
+        let uri = codeweaver_lsp::protocol::file_uri(&path);
+        app.panes[0].document_uri = Some(uri.clone());
+        let before = app.editor().version();
+
+        let request = RenameRequest {
+            uri: uri.clone(),
+            version: before,
+            new_name: "run".to_owned(),
+            old_name: "main".to_owned(),
+        };
+        app.apply_rename(rename_edit(&uri, "run"), &request);
+        let said = app.status.clone().expect("the editor said something");
+        assert!(said.contains("1 个文件"), "got {said}");
+        assert!(said.contains("1 处"), "got {said}");
+        assert!(said.contains("回车才改"), "got {said}");
+        assert!(said.contains("Esc 取消"), "got {said}");
+    }
+
+    #[test]
+    fn a_rename_that_is_cancelled_changes_nothing() {
+        let path = scratch("rename-cancelled.txt");
+        fs::write(&path, "fn main() {}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(path.clone())).expect("the application starts");
+        let uri = codeweaver_lsp::protocol::file_uri(&path);
+        app.panes[0].document_uri = Some(uri.clone());
+        let before = app.editor().version();
+
+        let request = RenameRequest {
+            uri: uri.clone(),
+            version: before,
+            new_name: "run".to_owned(),
+            old_name: "main".to_owned(),
+        };
+        app.apply_rename(rename_edit(&uri, "run"), &request);
+        assert!(app.rename_preview.is_some(), "the renaming waits");
+
+        app.handle_rename_preview_key(&named(NamedKey::Escape));
+        assert!(app.rename_preview.is_none(), "the renaming is over");
+        assert_eq!(app.editor().text(), "fn main() {}\n", "nothing was changed");
+        assert_eq!(app.editor().version(), before, "the text is untouched");
+    }
+
+    #[test]
+    fn a_rename_that_waits_takes_every_key() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.rename_preview = Some(RenamePreview {
+            edit: WorkspaceEdit::default(),
+            request: RenameRequest {
+                uri: "file:///C:/work/main.rs".to_owned(),
+                version: 0,
+                new_name: "run".to_owned(),
+                old_name: "main".to_owned(),
+            },
+            summary: rename::RenameSummary::default(),
+        });
+
+        // Nothing may happen behind the renaming that the user cannot see.
+        assert!(app.handle_rename_preview_key(&character("x")));
+        assert!(app.rename_preview.is_some(), "the renaming still waits");
+        assert!(
+            app.status
+                .as_ref()
+                .expect("the editor said something")
+                .contains("回车才改"),
+            "the editor has to say how the renaming is confirmed"
+        );
+    }
+
+    #[test]
+    fn a_rename_that_waits_is_a_modal_box() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        assert!(!app.a_modal_is_open(), "there is no box at the start");
+        app.rename_preview = Some(RenamePreview {
+            edit: WorkspaceEdit::default(),
+            request: RenameRequest {
+                uri: "file:///C:/work/main.rs".to_owned(),
+                version: 0,
+                new_name: "run".to_owned(),
+                old_name: "main".to_owned(),
+            },
+            summary: rename::RenameSummary::default(),
+        });
+        assert!(
+            app.a_modal_is_open(),
+            "two boxes may not be open at the same time"
+        );
+    }
+
+    #[test]
+    fn the_name_under_the_caret_is_used_when_the_server_cannot_be_asked() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.editor_mut().load_text("let value = 1;\n");
+        app.pane_mut().editor.set_carets(&[TextOffset(5)]);
+
+        app.open_the_rename_box_at_the_caret(None);
+        let rename = app.rename_box.as_ref().expect("the box is open");
+        assert_eq!(rename.text(), "value");
+        assert_eq!(rename.start(), 4);
+    }
+
+    #[test]
+    fn a_place_with_no_name_says_that_there_is_none() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.editor_mut().load_text("let value = 1;\n");
+        // The caret is in front of the equals sign.
+        app.pane_mut().editor.set_carets(&[TextOffset(10)]);
+
+        app.open_the_rename_box_at_the_caret(None);
+        assert!(app.rename_box.is_none(), "there is nothing to rename");
+        assert!(
+            app.status
+                .as_ref()
+                .expect("the editor said something")
+                .contains("没有可以重命名的名字"),
+            "the editor has to say why there is no name"
+        );
+    }
+
+    #[test]
+    fn the_reason_the_server_could_not_be_asked_is_said() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.editor_mut().load_text("let value = 1;\n");
+        app.pane_mut().editor.set_carets(&[TextOffset(5)]);
+
+        // The editor is doing this by itself, and the reason why is said.
+        app.open_the_rename_box_at_the_caret(Some("问服务器失败；按本地判断"));
+        assert!(app.rename_box.is_some(), "the box is still open");
+        let said = app.status.clone().expect("the editor said something");
+        assert!(said.contains("问服务器失败"), "got {said}");
+        assert!(said.contains("回车确认"), "got {said}");
     }
 
     #[test]
@@ -11919,6 +12725,7 @@ mod tests {
             uri: uri.clone(),
             version: before + 1,
             new_name: "run".to_owned(),
+            old_name: "main".to_owned(),
         };
         assert!(!app.apply_rename(rename_edit(&uri, "run"), &request));
         assert_eq!(app.editor().text(), "fn main() {}\n");
@@ -11954,8 +12761,15 @@ mod tests {
             uri: main_uri.clone(),
             version: before,
             new_name: "run".to_owned(),
+            old_name: "main".to_owned(),
         };
-        assert!(app.apply_rename(edit, &request), "the renaming happened");
+        assert!(app.apply_rename(edit, &request), "the renaming waits");
+        assert_eq!(
+            app.editor().text(),
+            "fn main() {}\n",
+            "nothing is changed before the user says yes"
+        );
+        app.handle_rename_preview_key(&named(NamedKey::Enter));
         assert_eq!(app.editor().text(), "fn run() {}\n");
         assert_eq!(
             fs::read_to_string(&other).unwrap(),
@@ -11990,17 +12804,19 @@ mod tests {
             uri: uri.clone(),
             version: before,
             new_name: "run".to_owned(),
+            old_name: "main".to_owned(),
         };
-        assert!(
-            !app.apply_rename(
-                WorkspaceEdit {
-                    changes,
-                    document_changes: Vec::new(),
-                    resource_operations: Vec::new(),
-                },
-                &request
-            )
-        );
+        // The editor waits for the user, and the place of the edit does not
+        // fit the file: the answer is refused when it is put in.
+        assert!(app.apply_rename(
+            WorkspaceEdit {
+                changes,
+                document_changes: Vec::new(),
+                resource_operations: Vec::new(),
+            },
+            &request
+        ));
+        app.handle_rename_preview_key(&named(NamedKey::Enter));
         assert_eq!(app.editor().text(), "fn main() {}\n");
         assert!(
             app.status
@@ -12398,7 +13214,7 @@ mod tests {
 
         // The strip is laid out and hit the same way as it is drawn.
         let size = Size::new(1200.0, 800.0);
-        let layout = WindowLayout::of(size, 0.0, true, 1);
+        let layout = WindowLayout::of(size, 0.0, true, &Shape::leaf());
         let mut measurer = MonospaceMeasurer::new(13.0);
         let tabs = tabs_of_a_column(&app.tabs, &app.groups, 0);
         let active = front_of_a_column(&app.groups, 0);
@@ -13222,6 +14038,116 @@ mod tests {
     }
 
     #[test]
+    fn the_window_can_be_split_into_three_columns() {
+        let directory = scratch_dir("split-three");
+        let file = directory.join("main.rs");
+        fs::write(&file, "one\ntwo\nthree").unwrap();
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+
+        assert!(app.run_named_command("view.splitRight"));
+        assert!(app.run_named_command("view.splitRight"));
+        assert!(app.run_named_command("view.splitRight"));
+        assert_eq!(app.groups.len(), 4, "the window has four columns now");
+
+        // The columns do not lie on top of each other.
+        let layout = WindowLayout::of(
+            Size::new(1280.0, 800.0),
+            0.0,
+            true,
+            app.groups.shape(),
+        );
+        assert_eq!(layout.columns.len(), 4);
+        for pair in layout.columns.windows(2) {
+            assert!(pair[0].column.max_x() <= pair[1].column.origin.x);
+        }
+
+        // The status bar says which column has the keyboard.
+        let status = app.status_bar_text();
+        assert!(status.right.contains("栏 4/4"), "got {}", status.right);
+    }
+
+    #[test]
+    fn the_window_can_be_split_downwards() {
+        let directory = scratch_dir("split-down");
+        let file = directory.join("main.rs");
+        fs::write(&file, "one\ntwo\nthree").unwrap();
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+
+        assert!(app.run_named_command("view.splitDown"));
+        assert_eq!(app.groups.len(), 2, "the window has two columns now");
+        assert!(app.groups.has_stacked(), "the window is divided downwards");
+
+        // The column under the other one is an editor of its own: it has a
+        // strip of tabs of its own, under the text of the one above.
+        let layout = WindowLayout::of(
+            Size::new(1280.0, 800.0),
+            0.0,
+            true,
+            app.groups.shape(),
+        );
+        let top = layout.column(0).expect("there is a column");
+        let bottom = layout.column(1).expect("there is a column");
+        assert_eq!(top.tab_bar.origin.y, 0.0);
+        assert!(bottom.tab_bar.origin.y > 0.0);
+        assert!(top.body.max_y() <= bottom.body.origin.y);
+
+        // The status bar says the window is divided downwards.
+        let status = app.status_bar_text();
+        assert!(status.right.contains("上下分栏"), "got {}", status.right);
+    }
+
+    #[test]
+    fn the_shape_of_the_window_is_remembered() {
+        let directory = scratch_dir("split-shape");
+        let first = directory.join("first.rs");
+        let second = directory.join("second.rs");
+        let third = directory.join("third.rs");
+        fs::write(&first, "one\n").unwrap();
+        fs::write(&second, "two\n").unwrap();
+        fs::write(&third, "three\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(first.clone())).expect("the application starts");
+        // A column with a file of its own in it: the file is opened in the
+        // column that has the keyboard.
+        app.run_named_command("view.splitRight");
+        app.open_file(&second);
+        app.run_named_command("view.splitDown");
+        app.open_file(&third);
+        assert_eq!(app.groups.len(), 3, "the window has three columns now");
+
+        let session = app.session();
+        assert_eq!(session.columns.len(), 3, "the three columns are remembered");
+        let shape = session.shape.as_ref().expect("the shape is remembered");
+        assert_eq!(shape.leaves(), 3);
+        assert!(shape.has_stacked(), "the shape says the window is divided downwards");
+
+        // A window that is put back has the same shape.
+        let mut other = NativeApplication::new(None).expect("the application starts");
+        let notes = other.resume(&session);
+        assert!(notes.is_empty(), "got {notes:?}");
+        assert_eq!(other.groups.len(), 3, "the window is split again");
+        assert!(
+            other.groups.has_stacked(),
+            "the shape came back with it"
+        );
+    }
+
+    #[test]
+    fn a_column_that_shows_nothing_is_left_out_of_the_shape() {
+        let directory = scratch_dir("split-empty");
+        let file = directory.join("main.rs");
+        fs::write(&file, "one\n").unwrap();
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+        // The new column shows a file with no name: it cannot be put back.
+        app.run_named_command("view.splitRight");
+
+        let session = app.session();
+        assert_eq!(session.columns.len(), 1, "only the column with a file is left");
+        let shape = session.shape.as_ref().expect("the shape is remembered");
+        assert_eq!(shape.leaves(), 1, "the shape left the empty column out");
+    }
+
+    #[test]
     fn the_window_can_be_split_into_two_columns() {
         let directory = scratch_dir("split");
         let file = directory.join("main.rs");
@@ -13242,7 +14168,7 @@ mod tests {
         );
 
         // The two columns do not lie on top of each other.
-        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 2);
+        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::of_leaves(2));
         let left = layout.column(0).expect("there is a column");
         let right = layout.column(1).expect("there is a column");
         assert!(left.body.max_x() <= right.body.origin.x);
@@ -13262,7 +14188,7 @@ mod tests {
         // The layout is worked out here and not by the application: a test
         // has no window, and the size of a window that is not there is
         // nothing at all.
-        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, 2);
+        let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::of_leaves(2));
         let left = layout.column(0).expect("there is a column");
         let clicked = Point {
             x: left.body.origin.x + 10.0,
@@ -13536,6 +14462,7 @@ mod tests {
                 front: 0,
             }],
             active: 0,
+            shape: None,
         };
         let notes = app.resume(&session);
         assert!(notes.is_empty(), "got {notes:?}");
@@ -13579,6 +14506,7 @@ mod tests {
                 },
             ],
             active: 1,
+            shape: None,
         };
         let notes = app.resume(&session);
         assert!(notes.is_empty(), "got {notes:?}");
@@ -13630,6 +14558,7 @@ mod tests {
                 front: 0,
             }],
             active: 0,
+            shape: None,
         };
         let notes = app.resume(&session);
         assert_eq!(notes.len(), 1, "got {notes:?}");
@@ -13694,6 +14623,7 @@ mod tests {
                 front: 0,
             }],
             active: 0,
+            shape: None,
         };
         let notes = app.resume(&session);
         assert!(notes.is_empty(), "got {notes:?}");
@@ -13721,6 +14651,7 @@ mod tests {
                 front: 0,
             }],
             active: 0,
+            shape: None,
         };
         let notes = app.resume(&session);
         assert!(notes.is_empty(), "got {notes:?}");
@@ -13753,6 +14684,7 @@ mod tests {
                 front: 0,
             }],
             active: 0,
+            shape: None,
         };
         app.resume(&session);
         assert_eq!(app.panes[0].editor.caret().0, 0);

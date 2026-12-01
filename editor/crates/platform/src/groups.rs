@@ -521,7 +521,9 @@ mod tests {
         groups.remove(1);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups.tabs_of(0), &[0]);
-        assert_eq!(groups.tabs_of(1), &[2]);
+        // The tab of the third column moved one place forward in the tab bar
+        // of the window, because the second one closed.
+        assert_eq!(groups.tabs_of(1), &[1]);
         // The shape is a row again: the piece the column had is gone, and its
         // brother took it.
         assert!(!groups.has_stacked());

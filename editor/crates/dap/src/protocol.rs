@@ -11,10 +11,34 @@ use serde_json::{Value, json};
 
 /// A breakpoint as the adapter is told about it.
 ///
-/// The line the program is to stop at, and what has to be true for it to
-/// stop there. A breakpoint without a condition stops the program every time
-/// it comes to that line.
-pub type BreakpointRequest = (u32, Option<String>);
+/// The line the program is to stop at, what has to be true for it to stop
+/// there, and how many times the line has to be reached before it stops.
+///
+/// A breakpoint without a condition stops the program every time it comes to
+/// that line. A breakpoint with a hit condition stops it the Nth time it comes
+/// to that line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BreakpointRequest {
+    /// The line the program is to stop at.
+    pub line: u32,
+    /// The condition that has to be true for the program to stop there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// How many times the line has to be reached before the program stops there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_condition: Option<String>,
+}
+
+impl BreakpointRequest {
+    /// A breakpoint that stops the program every time it comes to that line.
+    pub fn every_time(line: u32) -> Self {
+        BreakpointRequest {
+            line,
+            condition: None,
+            hit_condition: None,
+        }
+    }
+}
 
 /// What the adapter is told when the program starts.
 ///
@@ -102,6 +126,13 @@ pub struct SourceBreakpoint {
     /// comes to that line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
+    /// How many times the line has to be reached before the program stops here.
+    ///
+    /// `3` means that the program stops the third time it comes to that line.
+    /// This is the adapter's business: the editor only says what the person
+    /// asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_condition: Option<String>,
 }
 
 /// A breakpoint the adapter says it has.
@@ -116,9 +147,18 @@ pub struct Breakpoint {
     /// The line the breakpoint ended up on.
     #[serde(default)]
     pub line: Option<u32>,
+    /// The file the breakpoint is in.
+    #[serde(default)]
+    pub source: Option<Source>,
     /// What the adapter says about it.
     #[serde(default)]
     pub message: Option<String>,
+    /// How many times the breakpoint has been hit.
+    ///
+    /// The adapter says it only when it wants to; the editor counts the hits
+    /// by itself when the adapter does not.
+    #[serde(default)]
+    pub hit_count: Option<u64>,
 }
 
 /// One frame of the stack.

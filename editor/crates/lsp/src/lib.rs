@@ -104,6 +104,12 @@ enum Pending {
     Formatting(Sender<Result<Vec<TextEdit>, LspError>>),
     /// A rename answer says which files change, so it has its own way in.
     Rename(Sender<Result<WorkspaceEdit, LspError>>),
+    /// The answer of an on-type formatting: a list of edits, like the answer of
+    /// a formatting request.
+    OnTypeFormatting(Sender<Result<Vec<TextEdit>, LspError>>),
+    /// The answer of a prepare-rename: the range that can be renamed, or
+    /// nothing at all when the place cannot be renamed.
+    PrepareRename(Sender<Result<Option<Range>, LspError>>),
     /// The code actions the server offers, and the commands that go with them.
     CodeActions(Sender<Result<Vec<CodeAction>, LspError>>),
     /// The answer of a command the editor ran for the server.
@@ -119,6 +125,31 @@ struct Waiting {
     language_id: String,
     version: i64,
     text: String,
+}
+
+/// What the server says it can do.
+///
+/// The server says this in its answer to the handshake. The window asks
+/// about it before it asks the server to do anything: a server that cannot
+/// do a thing should not be troubled with it.
+#[derive(Clone, Debug)]
+struct Abilities {
+    /// How the server wants to be told about changes.
+    sync_kind: TextDocumentSyncKind,
+    /// The characters the server wants to hear about when a character is typed.
+    on_type_triggers: Vec<String>,
+    /// Whether the server can say whether a place can be renamed.
+    prepare_rename: bool,
+}
+
+impl Default for Abilities {
+    fn default() -> Self {
+        Abilities {
+            sync_kind: TextDocumentSyncKind::Full,
+            on_type_triggers: Vec::new(),
+            prepare_rename: false,
+        }
+    }
 }
 
 /// A connection to a language server.
@@ -139,6 +170,12 @@ pub struct Client {
     renames: Receiver<Result<WorkspaceEdit, LspError>>,
     /// Where the answer of a rename request goes.
     rename_sender: Sender<Result<WorkspaceEdit, LspError>>,
+    on_type_formattings: Receiver<Result<Vec<TextEdit>, LspError>>,
+    /// Where the answer of an on-type formatting request goes.
+    on_type_formatting_sender: Sender<Result<Vec<TextEdit>, LspError>>,
+    prepare_renames: Receiver<Result<Option<Range>, LspError>>,
+    /// Where the answer of a prepare-rename request goes.
+    prepare_rename_sender: Sender<Result<Option<Range>, LspError>>,
     code_actions: Receiver<Result<Vec<CodeAction>, LspError>>,
     /// Where the answers of the code action requests go.
     code_action_sender: Sender<Result<Vec<CodeAction>, LspError>>,
@@ -148,8 +185,8 @@ pub struct Client {
     running: Arc<AtomicBool>,
     /// Whether the handshake is done.
     ready: Arc<AtomicBool>,
-    /// How the server wants to be told about changes.
-    sync_kind: Arc<Mutex<TextDocumentSyncKind>>,
+    /// What the server said it can do when it was greeted.
+    abilities: Arc<Mutex<Abilities>>,
     /// The document that was opened before the handshake was done.
     waiting: Arc<Mutex<Option<Waiting>>>,
     /// The last lines the server wrote to its error output.
@@ -184,20 +221,24 @@ impl Client {
         let (response_sender, responses) = channel();
         let (formatting_sender, formattings) = channel();
         let (rename_sender, renames) = channel();
+        let (on_type_formatting_sender, on_type_formattings) = channel();
+        let (prepare_rename_sender, prepare_renames) = channel();
         let (code_action_sender, code_actions) = channel();
         let (command_sender, commands) = channel();
         let client_completions = completion_sender.clone();
         let client_responses = response_sender.clone();
         let client_formattings = formatting_sender.clone();
         let client_renames = rename_sender.clone();
+        let client_on_type_formattings = on_type_formatting_sender.clone();
+        let client_prepare_renames = prepare_rename_sender.clone();
         let client_code_actions = code_action_sender.clone();
         let client_commands = command_sender.clone();
         let pending: Arc<Mutex<HashMap<i64, Pending>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(Mutex::new(1));
         let running = Arc::new(AtomicBool::new(true));
         let ready = Arc::new(AtomicBool::new(false));
-        let sync_kind = Arc::new(Mutex::new(TextDocumentSyncKind::Full));
         let waiting: Arc<Mutex<Option<Waiting>>> = Arc::new(Mutex::new(None));
+        let abilities: Arc<Mutex<Abilities>> = Arc::new(Mutex::new(Abilities::default()));
 
         // The server writes what it thinks about the program to its error
         // output. Nobody is watching it, but when the server dies that text
@@ -224,12 +265,12 @@ impl Client {
             let pending = Arc::clone(&pending);
             let next_id = Arc::clone(&next_id);
             let ready = Arc::clone(&ready);
-            let sync_kind = Arc::clone(&sync_kind);
             let waiting = Arc::clone(&waiting);
+            let abilities = Arc::clone(&abilities);
             let root = root.to_path_buf();
             move || {
                 handshake(
-                    &stdin, &pending, &next_id, &ready, &sync_kind, &waiting, &root,
+                    &stdin, &pending, &next_id, &ready, &waiting, &abilities, &root,
                 )
             }
         });
@@ -247,13 +288,17 @@ impl Client {
             formatting_sender: client_formattings,
             renames,
             rename_sender: client_renames,
+            on_type_formattings,
+            on_type_formatting_sender: client_on_type_formattings,
+            prepare_renames,
+            prepare_rename_sender: client_prepare_renames,
             code_actions,
             code_action_sender: client_code_actions,
             commands,
             command_sender: client_commands,
             running,
             ready,
-            sync_kind,
+            abilities,
             waiting,
             errors,
             reader: Some(reader),
@@ -282,10 +327,10 @@ impl Client {
 
     /// How the server wants to be told about changes.
     pub fn sync_kind(&self) -> TextDocumentSyncKind {
-        *self
-            .sync_kind
+        self.abilities
             .lock()
-            .expect("the sync kind lock is not poisoned")
+            .expect("the abilities lock is not poisoned")
+            .sync_kind
     }
 
     /// Tells the server that a document was opened.
@@ -486,6 +531,62 @@ impl Client {
         self.write(&message)
     }
 
+    /// Asks the server to format the line after a character was typed.
+    ///
+    /// The answer arrives later: it is in [`Client::drain_on_type_formattings`].
+    pub fn request_on_type_formatting(
+        &self,
+        uri: &str,
+        position: Position,
+        ch: &str,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> Result<(), LspError> {
+        let id = self.next_id();
+        self.pending
+            .lock()
+            .expect("the pending lock is not poisoned")
+            .insert(id, Pending::OnTypeFormatting(self.on_type_formatting_sender.clone()));
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/onTypeFormatting",
+            "params": {
+                "textDocument": TextDocumentIdentifier { uri: uri.to_owned() },
+                "position": position,
+                "ch": ch,
+                "options": {
+                    "tabSize": tab_size,
+                    "insertSpaces": insert_spaces,
+                },
+            },
+        });
+        self.write(&message)
+    }
+
+    /// Asks the server whether the place of the caret can be renamed.
+    ///
+    /// The answer arrives later: it is in [`Client::drain_prepare_renames`].
+    pub fn request_prepare_rename(&self, uri: &str, position: Position) -> Result<(), LspError> {
+        let id = self.next_id();
+        self.pending
+            .lock()
+            .expect("the pending lock is not poisoned")
+            .insert(id, Pending::PrepareRename(self.prepare_rename_sender.clone()));
+
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "textDocument/prepareRename",
+            "params": {
+                "textDocument": TextDocumentIdentifier { uri: uri.to_owned() },
+                "position": position,
+            },
+        });
+        self.write(&message)
+    }
+
     /// Asks the server what it offers to do about a place in the document.
     ///
     /// The answer arrives later: it is in [`Client::drain_code_actions`].
@@ -593,6 +694,38 @@ impl Client {
         self.renames.try_iter().collect()
     }
 
+    /// Returns the answers of the on-type formatting requests that arrived
+    /// since the last call.
+    pub fn drain_on_type_formattings(&self) -> Vec<Result<Vec<TextEdit>, LspError>> {
+        self.on_type_formattings.try_iter().collect()
+    }
+
+    /// Returns the answers of the prepare-rename requests that arrived since
+    /// the last call.
+    pub fn drain_prepare_renames(&self) -> Vec<Result<Option<Range>, LspError>> {
+        self.prepare_renames.try_iter().collect()
+    }
+
+    /// The characters the server wants to hear about when a character is typed.
+    ///
+    /// The list is empty when the server does not do this: the editor then
+    /// does not ask it at all.
+    pub fn on_type_triggers(&self) -> Vec<String> {
+        self.abilities
+            .lock()
+            .expect("the abilities lock is not poisoned")
+            .on_type_triggers
+            .clone()
+    }
+
+    /// Whether the server can say whether a place can be renamed.
+    pub fn supports_prepare_rename(&self) -> bool {
+        self.abilities
+            .lock()
+            .expect("the abilities lock is not poisoned")
+            .prepare_rename
+    }
+
     /// Returns the answers of the code action requests that arrived since the
     /// last call.
     pub fn drain_code_actions(&self) -> Vec<Result<Vec<CodeAction>, LspError>> {
@@ -653,8 +786,8 @@ fn handshake(
     pending: &Arc<Mutex<HashMap<i64, Pending>>>,
     next_id: &Arc<Mutex<i64>>,
     ready: &Arc<AtomicBool>,
-    sync_kind: &Arc<Mutex<TextDocumentSyncKind>>,
     waiting: &Arc<Mutex<Option<Waiting>>>,
+    abilities: &Arc<Mutex<Abilities>>,
     root: &Path,
 ) {
     let id = {
@@ -697,11 +830,20 @@ fn handshake(
         return;
     };
 
-    // The server says how it wants to be told about changes.
+    // The server says how it wants to be told about changes, and what it can
+    // do: the characters it wants to hear about when a character is typed,
+    // and whether it can say whether a place can be renamed.
     if let Ok(result) = serde_json::from_value::<crate::protocol::InitializeResult>(answer) {
-        *sync_kind
+        let mut abilities = abilities
             .lock()
-            .expect("the sync kind lock is not poisoned") = result.capabilities.text_document_sync;
+            .expect("the abilities lock is not poisoned");
+        abilities.sync_kind = result.capabilities.text_document_sync;
+        if let Some(options) = result.capabilities.document_on_type_formatting_provider {
+            abilities.on_type_triggers = options.triggers();
+        }
+        if let Some(options) = result.capabilities.rename_provider {
+            abilities.prepare_rename = options.prepare_provider.unwrap_or(false);
+        }
     }
 
     let _ = write_frame(
@@ -782,6 +924,12 @@ fn read_loop(
                 let _ = sender.send(Err(LspError::Closed));
             }
             Pending::Rename(sender) => {
+                let _ = sender.send(Err(LspError::Closed));
+            }
+            Pending::OnTypeFormatting(sender) => {
+                let _ = sender.send(Err(LspError::Closed));
+            }
+            Pending::PrepareRename(sender) => {
                 let _ = sender.send(Err(LspError::Closed));
             }
             Pending::CodeActions(sender) => {
@@ -872,6 +1020,12 @@ fn dispatch(
                 }
                 Pending::Rename(sender) => {
                     let _ = sender.send(outcome.and_then(workspace_edit));
+                }
+                Pending::OnTypeFormatting(sender) => {
+                    let _ = sender.send(outcome.and_then(text_edits));
+                }
+                Pending::PrepareRename(sender) => {
+                    let _ = sender.send(outcome.map(crate::protocol::read_prepare_rename));
                 }
                 Pending::CodeActions(sender) => {
                     let _ = sender.send(outcome.and_then(code_actions));

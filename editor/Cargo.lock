@@ -305,6 +305,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeweaver-extensions"
+version = "0.9.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "codeweaver-lsp"
 version = "0.9.0"
 dependencies = [

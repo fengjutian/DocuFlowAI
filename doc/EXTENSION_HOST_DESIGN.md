@@ -1,0 +1,103 @@
+# 扩展生态（V0.10.0）设计
+
+文档状态：草案（组件先行；产品版本仍是 `0.9.0`）
+更新日期：2026-12-01
+
+编辑器现在有命令、工作区、语言服务、调试、Git、Agent——**每一件都是编辑器自己写死的**。扩展生态要解决的是另一件事：**让别人往编辑器里加东西，而不用重新编译它**。
+
+这份文档定三件事：扩展长什么样（清单）、扩展从哪里来（发现与启停）、扩展怎么跑起来（宿主与 API）。第三件还没开始，前两件的**纯计算部分**已经落地在 `editor/crates/extensions`。
+
+## 1. 扩展是什么
+
+一个扩展是**一个文件夹**，里面有一份 `extension.json`：
+
+```json
+{
+  "name": "rust-tools",
+  "displayName": "Rust Tools",
+  "version": "1.2.0",
+  "publisher": "codeweaver",
+  "description": "A few commands for Rust projects",
+  "engines": { "codeweaver": ">=0.10.0" },
+  "main": "./main.js",
+  "activationEvents": ["onCommand:rust-tools.format"],
+  "contributes": {
+    "commands": [
+      { "command": "rust-tools.format", "title": "格式化 Rust 工程" }
+    ]
+  }
+}
+```
+
+| 字段 | 必填 | 含义 |
+|---|---|---|
+| `name` | 是 | 扩展自己的名字，只能用小写字母、数字、`-` `_` `.`——它会进每一条命令的 id |
+| `version` | 是 | `主.次.修订`，三段数字 |
+| `engines.codeweaver` | 是 | 给哪个版本的编辑器写的（现在只记录，不做版本比较） |
+| `displayName` | 否 | 给人看的名字；缺省用 `name` |
+| `publisher` | 否 | 作者；有它时扩展的 id 是 `publisher.name` |
+| `main` | 否 | 扩展的程序（相对扩展文件夹）；**没有 `main` 的扩展只有清单，不启动** |
+| `activationEvents` | 否 | 什么时候启动它（现在只记录） |
+| `contributes.commands` | 否 | 它加进来的命令：`command`（id）与 `title`（面板里给人看的名字） |
+
+**读不出来的清单不是半个扩展**：缺 `name`、缺 `version`、缺 `engines`、`main` 写成绝对路径、命令重名——每一种都**逐条说清楚**，这份清单不被采用。
+
+## 2. 扩展从哪里来
+
+两个文件夹，按顺序读：
+
+1. **用户的**：`%APPDATA%\CodeWeaver\extensions`；
+2. **工程的**：`<工程根>\.codeweaver\extensions`。
+
+每个子文件夹是**一个扩展**（里面有 `extension.json` 才算；没有清单的文件夹跳过，不报错）。同一个 id 装了两份时，**先读到的那份赢**，并说明另一份在哪。
+
+**启停不写进扩展的文件夹**：扩展的文件夹是扩展自己的，删掉重装就是新的一份。启停单独记在 `%APPDATA%\CodeWeaver\extensions.json`：
+
+```json
+{ "disabled": ["codeweaver.rust-tools"] }
+```
+
+没被点名的扩展就是开着的。
+
+## 3. 已经落地的组件
+
+`editor/crates/extensions`（23 个单测，不认识窗口）：
+
+- `manifest::{parse, read, Manifest, Contribution}`——清单的读取与校验；
+- `discovery::{discover, user_folder, project_folder, Installed, Discovery}`——找文件夹、去重、按启停状态标记；
+- `store::{read, write, Store, user_path}`——启停状态的文件读写。
+
+它**不启动任何程序**：这是有意的。清单与发现是纯计算，能不开窗口、不起进程地测；宿主是下一层。
+
+## 4. 还没做的（按顺序）
+
+### 4.1 扩展视图（下一步）
+
+侧边栏的「扩展」分区现在是占位。接上组件之后要有的行为：
+
+- 列出装了哪些扩展（名字、版本、id、开/停）；
+- 回车切换开/停，立刻写进 `extensions.json`；
+- 清单读不出来时，**在列表里说哪一份、哪一条不对**，不是什么都不显示；
+- 一个都没装时，说清楚**把扩展放进哪个文件夹**。
+
+### 4.2 扩展宿主
+
+- 宿主是一个进程（Node/TypeScript，跑在已有的 Node 运行时里），编辑器通过 **JSON-RPC over stdio** 跟它说话；
+- 启动时机由 `activationEvents` 决定（第一版先支持 `onCommand` 与 `*`）；
+- 编辑器发 `executeCommand`，宿主回结果；宿主可以发 `showMessage`、`applyEdit` 这类请求。
+
+**环境约束**（写在 `AGENTS.md` 里）：仓库里的二进制是低完整性，**起不了中等完整性的 `node.exe`**。因此宿主的验收要么把二进制复制到工作区之外跑（像 `git-unit-check.ps1` / `dap-real-check.ps1`），要么先用一个**假的宿主进程**（仓库里的测试二进制）把协议钉住。后者能进 `cargo test`，前者才是「真 Node」的证据——两份证据分开记。
+
+### 4.3 扩展 API 第一版
+
+命令、菜单、侧边栏视图、文件读写、编辑器访问（读文本、设选区、插入文本）。第一版刻意小：**先让一个真实的扩展能做一件小事**，再扩展面。
+
+### 4.4 安装与清单
+
+从文件夹安装（拷贝到用户扩展目录）、启用/停用、卸载；`third_party` 与许可证清单照旧。
+
+## 5. 边界（这份设计不承诺的）
+
+- **不做扩展市场**：没有下载、没有评分、没有签名；
+- **不做进程内沙箱**：宿主进程的隔离是运行时的 OS 边界那件事（V1.0.0 的 P0-017 系列），不在扩展这一层另造一套；
+- **不兼容 VS Code 的扩展**（JS API 面太大）：清单形状对齐 VS Code，是为了让人**看得懂**，不是为了直接装 VS Code 的扩展。

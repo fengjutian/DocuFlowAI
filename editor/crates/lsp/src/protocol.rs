@@ -384,8 +384,43 @@ pub struct CompletionList {
     pub items: Vec<CompletionItem>,
 }
 
-/// What the server said it can do.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// The characters the server wants to hear about when a character is typed.
+///
+/// The server says which ones they are. The editor does not guess: a wrong
+/// guess changes the text of the document for nothing, and the server is the
+/// only one that knows what it wants to do with a character.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnTypeFormattingOptions {
+    /// The first character the server wants to hear about.
+    #[serde(default, rename = "firstTriggerCharacter")]
+    pub first_trigger_character: Option<String>,
+    /// The other characters the server wants to hear about.
+    #[serde(default, rename = "moreTriggerCharacter")]
+    pub more_trigger_characters: Vec<String>,
+}
+
+impl OnTypeFormattingOptions {
+    /// Every character the server wants to hear about.
+    pub fn triggers(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        if let Some(first) = self.first_trigger_character.as_ref() {
+            all.push(first.clone());
+        }
+        all.extend(self.more_trigger_characters.iter().cloned());
+        all
+    }
+}
+
+/// What the server says about renaming.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProviderOptions {
+    /// Whether the server can say whether a place can be renamed.
+    #[serde(default, rename = "prepareProvider")]
+    pub prepare_provider: Option<bool>,
+}
+
+/// What the server says about renaming.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerCapabilities {
     /// Whether the server can complete code.
     #[serde(default, rename = "completionProvider")]
@@ -397,6 +432,53 @@ pub struct ServerCapabilities {
         deserialize_with = "read_sync_kind"
     )]
     pub text_document_sync: TextDocumentSyncKind,
+    /// The characters the server wants to hear about when a character is typed.
+    #[serde(default, rename = "documentOnTypeFormattingProvider")]
+    pub document_on_type_formatting_provider: Option<OnTypeFormattingOptions>,
+    /// What the server says about renaming.
+    #[serde(
+        default,
+        rename = "renameProvider",
+        deserialize_with = "read_rename_provider"
+    )]
+    pub rename_provider: Option<RenameProviderOptions>,
+}
+
+/// Reads what the server says about renaming.
+///
+/// The protocol has two ways of saying it: `true` — the server renames, and
+/// nothing else — or an object that holds the options together. A server
+/// that says only `true` cannot be asked whether a place can be renamed.
+fn read_rename_provider<'de, D>(deserializer: D) -> Result<Option<RenameProviderOptions>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Bool(_) => Some(RenameProviderOptions::default()),
+        serde_json::Value::Object(fields) => {
+            serde_json::from_value(serde_json::Value::Object(fields)).ok()
+        }
+        _ => None,
+    })
+}
+
+/// Reads the answer of a `prepareRename` request.
+///
+/// The protocol has three ways of saying it: a range, a range with the name
+/// to put in the box, or **nothing at all** — which means the place cannot be
+/// renamed. The range is what the editor wants; the name is a nicety.
+pub fn read_prepare_rename(value: serde_json::Value) -> Option<Range> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Object(fields) => {
+            if let Some(range) = fields.get("range") {
+                return serde_json::from_value(range.clone()).ok();
+            }
+            serde_json::from_value(serde_json::Value::Object(fields)).ok()
+        }
+        _ => None,
+    }
 }
 
 /// The answer to the `initialize` request.
@@ -580,5 +662,96 @@ mod tests {
             quiet.capabilities.text_document_sync,
             TextDocumentSyncKind::None
         );
+    }
+
+    #[test]
+    fn the_characters_the_server_wants_to_hear_about_are_read() {
+        let result: InitializeResult = serde_json::from_str(
+            r#"{"capabilities":{"documentOnTypeFormattingProvider":{
+                "firstTriggerCharacter":"}",
+                "moreTriggerCharacter":[";","\n"]
+            }}}"#,
+        )
+        .unwrap();
+        let options = result
+            .capabilities
+            .document_on_type_formatting_provider
+            .expect("the server says what it wants to hear about");
+        assert_eq!(options.triggers(), vec!["}", ";", "\n"]);
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_about_characters_has_no_triggers() {
+        let result: InitializeResult =
+            serde_json::from_str(r#"{"capabilities":{}}"#).unwrap();
+        assert!(
+            result
+                .capabilities
+                .document_on_type_formatting_provider
+                .is_none(),
+            "there is nothing to listen to"
+        );
+    }
+
+    #[test]
+    fn a_server_that_can_prepare_a_rename_says_so() {
+        let result: InitializeResult = serde_json::from_str(
+            r#"{"capabilities":{"renameProvider":{"prepareProvider":true}}}"#,
+        )
+        .unwrap();
+        let provider = result
+            .capabilities
+            .rename_provider
+            .expect("the server says what it does about renaming");
+        assert_eq!(provider.prepare_provider, Some(true));
+    }
+
+    #[test]
+    fn a_server_that_only_renames_cannot_prepare() {
+        let result: InitializeResult =
+            serde_json::from_str(r#"{"capabilities":{"renameProvider":true}}"#).unwrap();
+        // The server said it renames, and nothing about preparing: the
+        // editor falls back to what it can do by itself.
+        assert!(
+            result.capabilities.rename_provider.is_none()
+                || result
+                    .capabilities
+                    .rename_provider
+                    .as_ref()
+                    .and_then(|provider| provider.prepare_provider)
+                    .is_none(),
+            "there is no preparing"
+        );
+    }
+
+    #[test]
+    fn a_range_is_the_answer_of_a_prepared_rename() {
+        let range = read_prepare_rename(serde_json::json!({
+            "start": { "line": 3, "character": 5 },
+            "end": { "line": 3, "character": 9 },
+        }));
+        let range = range.expect("there is a range");
+        assert_eq!(range.start, Position::new(3, 5));
+        assert_eq!(range.end, Position::new(3, 9));
+    }
+
+    #[test]
+    fn a_range_with_a_name_is_the_answer_of_a_prepared_rename() {
+        let range = read_prepare_rename(serde_json::json!({
+            "range": {
+                "start": { "line": 1, "character": 2 },
+                "end": { "line": 1, "character": 6 },
+            },
+            "placeholder": "name",
+        }));
+        let range = range.expect("there is a range");
+        assert_eq!(range.start, Position::new(1, 2));
+        assert_eq!(range.end, Position::new(1, 6));
+    }
+
+    #[test]
+    fn nothing_means_the_place_cannot_be_renamed() {
+        assert!(read_prepare_rename(serde_json::Value::Null).is_none());
+        assert!(read_prepare_rename(serde_json::json!({})).is_none());
     }
 }

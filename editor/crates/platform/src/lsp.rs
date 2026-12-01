@@ -179,6 +179,33 @@ pub fn position_of(buffer: &Buffer, offset: usize) -> Position {
     positions::position_at(buffer, offset)
 }
 
+/// The byte offset of a place the server named.
+///
+/// The server counts in UTF-16 code units and the editor counts in bytes:
+/// this is where the two are put together again.
+pub fn offset_of(buffer: &Buffer, position: Position) -> Option<usize> {
+    positions::offset_at(buffer, position)
+}
+
+/// Whether the server wants to hear about the character that was typed.
+///
+/// The server says which characters it wants to hear about, and the editor
+/// asks about those and about nothing else: asking about a character the
+/// server does not care about would change the text of the document for
+/// nothing.
+///
+/// The last character of the text is the one that counts: a text that came
+/// in at once (from an input method) ends with the character that was typed
+/// last.
+pub fn wants_on_type(triggers: &[String], typed: &str) -> bool {
+    let Some(character) = typed.chars().last() else {
+        return false;
+    };
+    triggers
+        .iter()
+        .any(|trigger| trigger.chars().eq(std::iter::once(character)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +286,27 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].range, 16..17);
         assert_eq!(marks[0].severity, MarkSeverity::Error);
+    }
+
+    #[test]
+    fn only_the_characters_the_server_wants_are_heard_about() {
+        let triggers = vec!["}".to_owned(), ";".to_owned()];
+        assert!(wants_on_type(&triggers, "}"));
+        assert!(wants_on_type(&triggers, ";"));
+        // A character the server did not ask about is not asked about.
+        assert!(!wants_on_type(&triggers, "a"));
+        // A server that says nothing is not asked about anything.
+        assert!(!wants_on_type(&[], "}"));
+        // Nothing typed is nothing to ask about.
+        assert!(!wants_on_type(&triggers, ""));
+    }
+
+    #[test]
+    fn the_last_character_of_a_text_is_the_one_that_counts() {
+        let triggers = vec!["}".to_owned()];
+        // A text that came in at once ends with the character that was typed
+        // last.
+        assert!(wants_on_type(&triggers, "abc}"));
+        assert!(!wants_on_type(&triggers, "}abc"));
     }
 }

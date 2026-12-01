@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::panes::{Axis, Shape};
+
 /// The name of the file the shape is remembered in.
 pub const FILE_NAME: &str = "session.json";
 
@@ -99,6 +101,13 @@ pub struct Session {
     pub columns: Vec<Column>,
     /// Which column had the keyboard.
     pub active: usize,
+    /// How the columns were divided: which one was beside which, and which one
+    /// was under which.
+    ///
+    /// It is `None` when the file says nothing about it — the first version
+    /// of the file did not write it. Such a window is put back as a row of
+    /// columns.
+    pub shape: Option<Shape>,
 }
 
 impl Session {
@@ -280,6 +289,27 @@ pub fn parse(text: &str) -> Loaded {
         });
     }
 
+    // The shape of the columns: which one is beside which, and which one is
+    // under which. A file that says nothing about it is put back as a row of
+    // columns — that is the shape every window can show.
+    let shape = match object.get("shape") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let mut leaves = 0;
+            match shape_of(value, &mut leaves, &mut errors) {
+                Some(shape) if leaves == columns.len() => Some(shape),
+                Some(_) => {
+                    errors.push(format!(
+                        "分栏的形状说 {leaves} 栏，文件里却是 {} 栏，按一排放",
+                        columns.len()
+                    ));
+                    None
+                }
+                None => None,
+            }
+        }
+    };
+
     let active = match object.get("active") {
         None => 0,
         Some(value) => match value.as_u64() {
@@ -308,8 +338,70 @@ pub fn parse(text: &str) -> Loaded {
             files,
             columns,
             active,
+            shape,
         },
         errors,
+    }
+}
+
+/// Reads the shape of the columns, and counts the columns it says.
+///
+/// The count is counted while reading, because the shape is the only place
+/// that says how many columns the window had: the columns themselves are
+/// listed one under the other, and a shape that says another number does not
+/// fit them.
+fn shape_of(value: &Value, leaves: &mut usize, errors: &mut Vec<String>) -> Option<Shape> {
+    let entry = value.as_object()?;
+    match entry.get("kind").and_then(Value::as_str) {
+        Some("leaf") => {
+            *leaves += 1;
+            Some(Shape::leaf())
+        }
+        Some("split") => {
+            let axis = match entry.get("axis").and_then(Value::as_str) {
+                Some("side") => Axis::Side,
+                Some("stacked") => Axis::Stacked,
+                _ => {
+                    errors.push("分栏的形状里 axis 不是 side 也不是 stacked，没有用上".to_owned());
+                    return None;
+                }
+            };
+            let Some(first) = entry.get("first") else {
+                errors.push("分栏的形状里少了一半，没有用上".to_owned());
+                return None;
+            };
+            let Some(second) = entry.get("second") else {
+                errors.push("分栏的形状里少了一半，没有用上".to_owned());
+                return None;
+            };
+            let first = shape_of(first, leaves, errors)?;
+            let second = shape_of(second, leaves, errors)?;
+            Some(Shape::Split {
+                axis,
+                first: Box::new(first),
+                second: Box::new(second),
+            })
+        }
+        _ => {
+            errors.push("分栏的形状说得不对，没有用上".to_owned());
+            None
+        }
+    }
+}
+
+/// The shape of the columns, as the file writes it.
+fn shape_to_json(shape: &Shape) -> Value {
+    match shape {
+        Shape::Leaf => json!({ "kind": "leaf" }),
+        Shape::Split { axis, first, second } => json!({
+            "kind": "split",
+            "axis": match axis {
+                Axis::Side => "side",
+                Axis::Stacked => "stacked",
+            },
+            "first": shape_to_json(first),
+            "second": shape_to_json(second),
+        }),
     }
 }
 
@@ -395,6 +487,7 @@ pub fn write(path: &Path, session: &Session) -> Result<(), String> {
         "files": files,
         "columns": columns,
         "active": session.active,
+        "shape": session.shape.as_ref().map(shape_to_json),
     });
     let mut text = serde_json::to_string_pretty(&value)
         .map_err(|error| format!("会话文件写不出来：{error}"))?;
@@ -588,6 +681,7 @@ mod tests {
                 },
             ],
             active: 1,
+            shape: None,
         };
         write(&path, &session).expect("the session is written");
         let loaded = read(&path);
@@ -611,5 +705,128 @@ mod tests {
             ..Session::default()
         };
         assert!(!session.is_empty());
+    }
+
+    #[test]
+    fn the_shape_of_the_columns_is_read_from_the_file() {
+        // Two columns side by side, the second one divided downwards: three
+        // columns in all.
+        let loaded = parse(
+            r#"{
+                "files": ["a.rs", "b.rs", "c.rs"],
+                "columns": [
+                    { "tabs": [0], "front": 0 },
+                    { "tabs": [1], "front": 0 },
+                    { "tabs": [2], "front": 0 }
+                ],
+                "active": 2,
+                "shape": {
+                    "kind": "split",
+                    "axis": "side",
+                    "first": {
+                        "kind": "split",
+                        "axis": "stacked",
+                        "first": { "kind": "leaf" },
+                        "second": { "kind": "leaf" }
+                    },
+                    "second": { "kind": "leaf" }
+                }
+            }"#,
+        );
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        let shape = loaded.session.shape.as_ref().expect("the shape is read");
+        assert_eq!(shape.leaves(), 3);
+        assert!(shape.has_stacked(), "the window is divided downwards");
+    }
+
+    #[test]
+    fn a_session_that_says_nothing_about_the_shape_is_read_as_a_row() {
+        let loaded = parse(r#"{ "files": ["a.rs", "b.rs"], "columns": [{ "tabs": [0] }, { "tabs": [1] }] }"#);
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        assert!(loaded.session.shape.is_none(), "there is no shape to use");
+    }
+
+    #[test]
+    fn a_shape_that_does_not_fit_the_columns_is_named() {
+        // The shape says three columns, the file says two.
+        let loaded = parse(
+            r#"{
+                "files": ["a.rs", "b.rs"],
+                "columns": [{ "tabs": [0] }, { "tabs": [1] }],
+                "shape": {
+                    "kind": "split",
+                    "axis": "side",
+                    "first": {
+                        "kind": "split",
+                        "axis": "side",
+                        "first": { "kind": "leaf" },
+                        "second": { "kind": "leaf" }
+                    },
+                    "second": { "kind": "leaf" }
+                }
+            }"#,
+        );
+        assert!(loaded.session.shape.is_none(), "the shape is not used");
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("栏")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn a_shape_that_is_said_wrong_is_named() {
+        let loaded = parse(
+            r#"{
+                "files": ["a.rs"],
+                "columns": [{ "tabs": [0] }],
+                "shape": { "kind": "split", "axis": "side" }
+            }"#,
+        );
+        assert!(loaded.session.shape.is_none(), "the shape is not used");
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("一半")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn the_shape_of_the_columns_is_written_and_read_again() {
+        let folder = scratch_dir("session-shape");
+        let path = folder.join(FILE_NAME);
+        let shape = Shape::of_leaves(2)
+            .split_at(1, Axis::Stacked)
+            .expect("the second column is divided downwards");
+        let session = Session {
+            workspace: None,
+            files: vec![
+                OpenFile::new("a.rs"),
+                OpenFile::new("b.rs"),
+                OpenFile::new("c.rs"),
+            ],
+            columns: vec![
+                Column {
+                    tabs: vec![0],
+                    front: 0,
+                },
+                Column {
+                    tabs: vec![1],
+                    front: 0,
+                },
+                Column {
+                    tabs: vec![2],
+                    front: 0,
+                },
+            ],
+            active: 1,
+            shape: Some(shape),
+        };
+        write(&path, &session).expect("the session is written");
+        let loaded = read(&path);
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        let shape = loaded.session.shape.as_ref().expect("the shape is read");
+        assert_eq!(shape.leaves(), 3);
+        assert!(shape.has_stacked(), "the window is divided downwards");
     }
 }
