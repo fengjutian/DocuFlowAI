@@ -57,6 +57,14 @@ impl CommandBox {
         self.text.type_text(text);
     }
 
+    /// Replaces a part of the command with something else.
+    ///
+    /// `start` and `length` say which part is to be replaced, and they are
+    /// counted in bytes.
+    pub fn replace(&mut self, start: usize, length: usize, text: &str) {
+        self.text.replace(start, length, text);
+    }
+
     /// Gives a key to the text of the command.
     ///
     /// Returns whether the key was one of the box's.

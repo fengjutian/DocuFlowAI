@@ -305,6 +305,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeweaver-extension-host"
+version = "0.9.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "codeweaver-extensions"
 version = "0.9.0"
 dependencies = [
@@ -331,6 +340,7 @@ dependencies = [
  "codeweaver-dap",
  "codeweaver-diff",
  "codeweaver-editor-core",
+ "codeweaver-extensions",
  "codeweaver-lsp",
  "codeweaver-render",
  "codeweaver-syntax",

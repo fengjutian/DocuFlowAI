@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use codeweaver_dap::handshake::Handshake;
-use codeweaver_dap::protocol::LaunchRequest;
+use codeweaver_dap::protocol::{BreakpointRequest, LaunchRequest};
 use codeweaver_dap::{AdapterConfig, Client, DapEvent};
 
 /// Starts the fake adapter and says hello to it.
@@ -282,6 +282,59 @@ fn an_expression_the_adapter_refuses_is_an_error() {
         error.to_string().contains("empty"),
         "the reason has to be said out loud: {error}"
     );
+}
+
+#[test]
+fn the_names_the_adapter_offers_arrive() {
+    let client = client();
+    // The adapter refuses a question without the place of the caret and
+    // without the frame: so an answer at all means that both went with it.
+    client
+        .completions("tot", 4, 1)
+        .expect("the question goes through");
+
+    let answer = wait_for(|| {
+        let mut answers = client.drain_completions();
+        (!answers.is_empty()).then(|| answers.remove(0))
+    });
+    let names = answer.expect("the adapter answered");
+    assert_eq!(names.len(), 1, "only the names that fit the word: {names:?}");
+    assert_eq!(names[0].label, "total");
+    assert_eq!(names[0].kind.as_deref(), Some("field"));
+    // The word that is to be replaced is the one before the caret.
+    assert_eq!(names[0].replaced_word(), Some((0, 3)));
+}
+
+#[test]
+fn the_names_replace_the_word_they_are_asked_about() {
+    let client = client();
+    // The word is in the middle of the line: the place of the word is where
+    // the word begins, and it is as long as the word.
+    client
+        .completions("x = tot", 8, 1)
+        .expect("the question goes through");
+
+    let answer = wait_for(|| {
+        let mut answers = client.drain_completions();
+        (!answers.is_empty()).then(|| answers.remove(0))
+    });
+    let names = answer.expect("the adapter answered");
+    assert_eq!(names[0].label, "total");
+    assert_eq!(names[0].replaced_word(), Some((4, 3)));
+}
+
+#[test]
+fn only_the_names_that_fit_the_word_are_offered() {
+    let client = client();
+    client.completions("c", 2, 1).expect("the question goes through");
+
+    let answer = wait_for(|| {
+        let mut answers = client.drain_completions();
+        (!answers.is_empty()).then(|| answers.remove(0))
+    });
+    let names = answer.expect("the adapter answered");
+    let labels: Vec<&str> = names.iter().map(|name| name.label.as_str()).collect();
+    assert_eq!(labels, ["count"], "only the names that fit the word");
 }
 
 #[test]

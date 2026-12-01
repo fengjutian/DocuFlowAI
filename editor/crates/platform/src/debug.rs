@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use codeweaver_dap::handshake::{Handshake, Step};
-use codeweaver_dap::protocol::{LaunchRequest, StackFrame, Variable};
+use codeweaver_dap::protocol::{CompletionItem, LaunchRequest, StackFrame, Variable};
 use codeweaver_dap::{AdapterConfig, Client, DapError, DapEvent};
 use codeweaver_text::{Anchor, Buffer};
 
@@ -616,6 +616,9 @@ impl Debugger {
             match answer {
                 Ok(breakpoints) => {
                     let asked = self.asked_files.pop_front();
+                    // The numbers the adapter gives now, and where the
+                    // breakpoints they belong to are.
+                    let mut fresh: Vec<(i64, String, u32)> = Vec::new();
                     for breakpoint in breakpoints {
                         // The file the breakpoint is in: the answer says it
                         // when the adapter says it, and the file that was
@@ -628,11 +631,26 @@ impl Debugger {
                         if let (Some(id), Some(path), Some(line)) =
                             (breakpoint.id, path, breakpoint.line)
                         {
-                            self.breakpoint_ids.insert(id, (path, line));
+                            fresh.push((id, path, line));
                         }
                         if let Some(message) = breakpoint.message {
                             self.push_output(&format!("断点：{message}"));
                         }
+                    }
+                    // The numbers of the breakpoints of this file are new
+                    // ones: the old numbers are of breakpoints that are not
+                    // there any more, and a hit of one of them would be
+                    // counted on a breakpoint that is not there.
+                    let mut files: Vec<String> =
+                        fresh.iter().map(|(_, path, _)| path.clone()).collect();
+                    if let Some(asked) = asked {
+                        files.push(asked);
+                    }
+                    for file in files {
+                        self.breakpoint_ids.retain(|_, (other, _)| other != &file);
+                    }
+                    for (id, path, line) in fresh {
+                        self.breakpoint_ids.insert(id, (path, line));
                     }
                 }
                 Err(error) => self.push_output(&format!("断点放不下：{error}")),
@@ -822,6 +840,10 @@ impl Debugger {
             return;
         };
         let path = path_for_the_adapter(&path);
+        // The file is remembered: the answer of the adapter comes back with
+        // the breakpoints of one file, and the answer does not always say
+        // which file it is about.
+        self.asked_files.push_back(path.clone());
         if let Err(error) = self
             .client
             .set_breakpoints_with_conditions(&path, breakpoints)
@@ -875,6 +897,24 @@ impl Debugger {
             self.push_output(&format!("变量读不到：{error}"));
         }
         true
+    }
+
+    /// Asks the adapter what names it offers for the text of the console.
+    ///
+    /// The names that are in scope are the adapter's business: it is the one
+    /// that knows the language of the program.
+    ///
+    /// Nothing means there is nothing to ask about: the stack has not been
+    /// read yet, and there is no scope to ask in. The names of a frame that
+    /// is not there are the names of nowhere.
+    pub fn ask_for_completions(&mut self, text: &str, column: u32) -> Option<Result<(), DapError>> {
+        let frame_id = self.frame_id?;
+        Some(self.client.completions(text, column, frame_id))
+    }
+
+    /// The answers of the requests for the names that are on offer.
+    pub fn drain_completions(&self) -> Vec<Result<Vec<CompletionItem>, DapError>> {
+        self.client.drain_completions()
     }
 
     /// Says what the adapter has said.
@@ -1449,6 +1489,164 @@ mod tests {
             breakpoints.lines_of("file:///main.rs") == vec![7],
             "the breakpoint is still there"
         );
+    }
+
+    #[test]
+    fn a_breakpoint_can_have_a_hit_condition() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+        breakpoints.set_hit_condition("file:///main.rs", 7, Some("3"));
+
+        assert_eq!(
+            breakpoints.hit_condition_of("file:///main.rs", 7),
+            Some("3"),
+            "the third hit is the one that stops the program"
+        );
+        assert_eq!(breakpoints.hit_conditions_of("file:///main.rs").len(), 1);
+    }
+
+    #[test]
+    fn the_condition_and_the_hit_condition_do_not_take_each_other_away() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+        breakpoints.set_condition("file:///main.rs", 7, Some("count > 3"));
+        breakpoints.set_hit_condition("file:///main.rs", 7, Some("3"));
+
+        // They are two different things: what has to be true, and which
+        // time it stops.
+        assert_eq!(breakpoints.condition_of("file:///main.rs", 7), Some("count > 3"));
+        assert_eq!(breakpoints.hit_condition_of("file:///main.rs", 7), Some("3"));
+
+        // And taking one away does not take the other one.
+        breakpoints.set_hit_condition("file:///main.rs", 7, None);
+        assert_eq!(
+            breakpoints.condition_of("file:///main.rs", 7),
+            Some("count > 3")
+        );
+        assert_eq!(breakpoints.hit_condition_of("file:///main.rs", 7), None);
+    }
+
+    #[test]
+    fn an_empty_hit_condition_is_no_hit_condition() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+        breakpoints.set_hit_condition("file:///main.rs", 7, Some("  "));
+
+        assert_eq!(breakpoints.hit_condition_of("file:///main.rs", 7), None);
+    }
+
+    #[test]
+    fn a_breakpoint_that_is_taken_away_takes_its_hit_condition_with_it() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+        breakpoints.set_hit_condition("file:///main.rs", 7, Some("3"));
+
+        assert!(!breakpoints.toggle("file:///main.rs", 7));
+        assert_eq!(
+            breakpoints.hit_condition_of("file:///main.rs", 7),
+            None,
+            "the hit condition belonged to the breakpoint"
+        );
+    }
+
+    #[test]
+    fn the_hit_condition_follows_the_breakpoint_that_moves() {
+        let (mut buffer, anchor) = buffer_of_three_lines();
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 3);
+        breakpoints.remember("file:///main.rs", 3, anchor);
+        breakpoints.set_hit_condition("file:///main.rs", 3, Some("3"));
+
+        put_a_line_above(&mut buffer, "zero\n");
+
+        assert!(breakpoints.follow("file:///main.rs", &buffer));
+        assert_eq!(breakpoints.lines_of("file:///main.rs"), vec![4]);
+        assert_eq!(
+            breakpoints.hit_condition_of("file:///main.rs", 4),
+            Some("3"),
+            "the hit condition goes where the breakpoint goes"
+        );
+    }
+
+    #[test]
+    fn the_hits_of_a_breakpoint_are_counted() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+        breakpoints.set_hit_count("file:///main.rs", 7, 3);
+
+        assert_eq!(breakpoints.hit_count_of("file:///main.rs", 7), Some(3));
+        assert_eq!(
+            breakpoints.hit_count_of("file:///main.rs", 9),
+            None,
+            "a breakpoint that was never hit has no count"
+        );
+    }
+
+    #[test]
+    fn the_count_is_forgotten_when_the_breakpoint_moves() {
+        let (mut buffer, anchor) = buffer_of_three_lines();
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 3);
+        breakpoints.remember("file:///main.rs", 3, anchor);
+        breakpoints.set_hit_count("file:///main.rs", 3, 3);
+
+        put_a_line_above(&mut buffer, "zero\n");
+
+        assert!(breakpoints.follow("file:///main.rs", &buffer));
+        assert_eq!(
+            breakpoints.hit_count_of("file:///main.rs", 4),
+            None,
+            "a breakpoint at another place is a breakpoint that was not hit yet"
+        );
+    }
+
+    #[test]
+    fn the_counts_are_forgotten_when_a_new_session_starts() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+        breakpoints.set_hit_count("file:///main.rs", 7, 3);
+
+        breakpoints.forget_the_hit_counts();
+
+        assert_eq!(
+            breakpoints.hit_count_of("file:///main.rs", 7),
+            None,
+            "the counts are of the session"
+        );
+        assert_eq!(
+            breakpoints.lines_of("file:///main.rs"),
+            vec![7],
+            "the breakpoints are still there"
+        );
+    }
+
+    #[test]
+    fn the_breakpoints_that_go_to_the_adapter_carry_the_hit_condition() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+        breakpoints.set_condition("file:///main.rs", 7, Some("count > 3"));
+        breakpoints.set_hit_condition("file:///main.rs", 7, Some("3"));
+
+        let list = breakpoints.with_conditions_of("file:///main.rs");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].line, 7);
+        assert_eq!(list[0].condition.as_deref(), Some("count > 3"));
+        assert_eq!(
+            list[0].hit_condition.as_deref(),
+            Some("3"),
+            "the adapter is told which hit stops the program"
+        );
+    }
+
+    #[test]
+    fn a_breakpoint_without_a_hit_condition_does_not_mention_one() {
+        let mut breakpoints = Breakpoints::default();
+        breakpoints.toggle("file:///main.rs", 7);
+
+        let list = breakpoints.with_conditions_of("file:///main.rs");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].hit_condition, None);
+        assert_eq!(list[0].condition, None);
     }
 
     /// The stack of a program that stopped: three frames.

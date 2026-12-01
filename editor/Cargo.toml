@@ -7,6 +7,7 @@ members = [
     "crates/dap",
     "crates/diff",
     "crates/editor-core",
+    "crates/extension-host",
     "crates/extensions",
     "crates/lsp",
     "crates/platform",

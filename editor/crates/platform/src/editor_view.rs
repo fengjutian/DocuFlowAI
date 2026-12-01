@@ -34,6 +34,15 @@ const MATCH_COLOR: Color = Color::rgb(0.34, 0.29, 0.10);
 const CURRENT_MATCH_COLOR: Color = Color::rgb(0.58, 0.46, 0.11);
 /// The color of the bracket that goes with the one next to the caret.
 const BRACKET_COLOR: Color = Color::rgb(0.10, 0.45, 0.42);
+/// The color of the line the caret is on.
+///
+/// It is a little lighter than the body and much quieter than the selection:
+/// the eye finds the line without the line becoming a thing of its own.
+const CURRENT_LINE_COLOR: Color = Color::rgb(0.105, 0.118, 0.148);
+/// The color of the lines that show the indentation.
+const INDENT_GUIDE_COLOR: Color = Color::rgb(0.150, 0.170, 0.210);
+/// How many spaces one step of the indentation is.
+const INDENT_STEP: usize = 4;
 /// The color of the dot that stands for the text that is folded away.
 const FOLDED_COLOR: Color = Color::rgb(0.52, 0.58, 0.68);
 
@@ -574,6 +583,52 @@ impl EditorView {
         }
 
         let caret = editor.caret().0;
+
+        // The line the caret is on is a little lighter than the rest: the
+        // eye finds where it is without hunting for the caret.
+        if let Some(line) = self
+            .layout
+            .lines
+            .iter()
+            .find(|line| line.range.start <= caret && caret < line.range.end.max(line.range.start + 1))
+        {
+            scene.push_quad(
+                Rect::new(
+                    body.origin.x,
+                    body.origin.y + line.y,
+                    body.size.width,
+                    line_height,
+                ),
+                CURRENT_LINE_COLOR,
+                clip,
+            );
+        }
+
+        // The indentation of every line is shown as a quiet line, one for
+        // each step of four spaces: the eye counts them instead of counting
+        // characters.
+        let space_width = measurer.measure(" ", self.layout.font_size).width.max(1.0);
+        for line in &self.layout.lines {
+            let spaces = line
+                .text
+                .chars()
+                .take_while(|character| *character == ' ' || *character == '\t')
+                .map(|character| if character == '\t' { INDENT_STEP } else { 1 })
+                .sum::<usize>();
+            let steps = spaces / INDENT_STEP;
+            for step in 1..=steps {
+                let x = body.origin.x + (step * INDENT_STEP) as f32 * space_width;
+                if x >= body.max_x() {
+                    break;
+                }
+                scene.push_quad(
+                    Rect::new(x, body.origin.y + line.y, 1.0, line_height),
+                    INDENT_GUIDE_COLOR,
+                    clip,
+                );
+            }
+        }
+
         for line in &self.layout.lines {
             let y = body.origin.y + line.y;
             // A line that runs under the floating part stops at its edge.
@@ -932,6 +987,55 @@ mod tests {
             .filter(|quad| quad.color == CARET_COLOR)
             .count();
         assert_eq!(carets, 2, "both carets must be drawn");
+    }
+
+    #[test]
+    fn the_line_of_the_caret_is_lighter_than_the_others() {
+        let (view, mut editor) = view_of("one\ntwo\n");
+        // The caret is on the second line.
+        editor.set_carets(&[TextOffset(5)]);
+
+        let mut scene = FrameScene::default();
+        let mut measurer = MonospaceMeasurer::new(10.0);
+        view.draw(
+            &mut scene,
+            &editor,
+            "",
+            Rect::new(0.0, 0.0, 1000.0, 200.0),
+            no_overlay(&[]),
+            &mut measurer,
+        );
+
+        let lit: Vec<&codeweaver_render::Quad> = scene
+            .quads
+            .iter()
+            .filter(|quad| quad.color == CURRENT_LINE_COLOR)
+            .collect();
+        assert_eq!(lit.len(), 1, "one line is lit, not two");
+        assert_eq!(lit[0].bounds.origin.y, 22.0, "the second line is the lit one");
+    }
+
+    #[test]
+    fn the_indentation_of_a_line_shows_its_steps() {
+        let (view, _editor) = view_of("    indented\nnone\n");
+
+        let mut scene = FrameScene::default();
+        let mut measurer = MonospaceMeasurer::new(10.0);
+        view.draw(
+            &mut scene,
+            &_editor,
+            "",
+            Rect::new(0.0, 0.0, 1000.0, 200.0),
+            no_overlay(&[]),
+            &mut measurer,
+        );
+
+        let guides = scene
+            .quads
+            .iter()
+            .filter(|quad| quad.color == INDENT_GUIDE_COLOR)
+            .count();
+        assert_eq!(guides, 1, "four spaces are one step of indentation");
     }
 
     #[test]

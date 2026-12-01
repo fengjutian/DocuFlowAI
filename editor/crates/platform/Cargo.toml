@@ -12,6 +12,7 @@ codeweaver-agent-ui = { path = "../agent-ui" }
 codeweaver-dap = { path = "../dap" }
 codeweaver-diff = { path = "../diff" }
 codeweaver-editor-core = { path = "../editor-core" }
+codeweaver-extensions = { path = "../extensions" }
 codeweaver-lsp = { path = "../lsp" }
 codeweaver-render = { path = "../render" }
 codeweaver-syntax = { path = "../syntax" }

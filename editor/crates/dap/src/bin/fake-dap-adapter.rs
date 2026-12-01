@@ -218,6 +218,52 @@ impl Adapter {
                 });
                 self.answer(output, seq, body);
             }
+            "completions" => {
+                // The names that are in scope are the adapter's business: it
+                // is the one that knows the language of the program. The
+                // adapter of the tests offers the names of the frame, and it
+                // says where the word that is to be replaced is — the way a
+                // real adapter does.
+                //
+                // Two things have to be said with the question, and a real
+                // adapter says no without them: the place of the caret and
+                // the frame the names are asked about.
+                let arguments = message.get("arguments");
+                let text = arguments
+                    .and_then(|arguments| arguments.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(column) = arguments
+                    .and_then(|arguments| arguments.get("column"))
+                    .and_then(Value::as_i64)
+                else {
+                    self.failure(output, seq, "the place of the caret is missing");
+                    return;
+                };
+                if arguments
+                    .and_then(|arguments| arguments.get("frameId"))
+                    .and_then(Value::as_i64)
+                    .is_none()
+                {
+                    self.failure(output, seq, "the frame of the names is missing");
+                    return;
+                }
+                let (word, start) = word_before_the_caret(text, column);
+                let targets: Vec<Value> = NAMES
+                    .iter()
+                    .filter(|name| name.starts_with(&word))
+                    .map(|name| {
+                        json!({
+                            "label": name,
+                            "type": "field",
+                            "start": start,
+                            "length": word.len(),
+                        })
+                    })
+                    .collect();
+                let body = json!({ "targets": targets });
+                self.answer(output, seq, body);
+            }
             "evaluate" => {
                 // The adapter does not really work the expression out: it
                 // says a worth that is always the same. What it does look
@@ -338,6 +384,31 @@ impl Adapter {
         self.seq += 1;
         self.seq
     }
+}
+
+/// The names the adapter of the tests offers for the console.
+const NAMES: &[&str] = &["total", "count", "name", "print"];
+
+/// The word before the caret, and where it begins.
+///
+/// The caret is counted from one, as the editor said in the hello: the text
+/// before the caret is one character shorter than the number.
+fn word_before_the_caret(text: &str, column: i64) -> (String, usize) {
+    let column = column.max(1) as usize;
+    let end = column.saturating_sub(1).min(text.len());
+    let before = &text[..end];
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|(_, character)| !is_part_of_a_word(*character))
+        .map(|(index, character)| index + character.len_utf8())
+        .unwrap_or(0);
+    (before[start..].to_owned(), start)
+}
+
+/// Whether a character is part of a word.
+fn is_part_of_a_word(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 /// The file the breakpoints of a request are in.

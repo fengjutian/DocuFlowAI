@@ -31,6 +31,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use codeweaver_dap::protocol::BreakpointRequest;
 use codeweaver_dap::AdapterConfig;
 use codeweaver_platform::debug::{DebugState, Debugger};
 
@@ -44,6 +45,18 @@ def work(value):
     return total
 answer = work(21)
 print(\"the program ran\", answer)
+";
+
+/// A program that comes to the same line again and again.
+///
+/// The breakpoint is on the third line, inside the loop: the program stops
+/// there once per turn of the loop, and the number of the turn says how many
+/// times the breakpoint was hit.
+const LOOP: &str = "\
+total = 0
+for i in range(6):
+    total = total + i
+print(\"the program ran\", total)
 ";
 
 /// The line the program stops at.
@@ -70,17 +83,27 @@ fn python() -> Option<String> {
 /// folder of the machine: the temporary folder is of the ordinary level, and
 /// a check that runs at the low level cannot write into it.
 fn write_the_program() -> PathBuf {
+    write_a_program("program.py", PROGRAM)
+}
+
+/// The program with the loop, in the folder of the crate.
+fn write_the_loop() -> PathBuf {
+    write_a_program("loop.py", LOOP)
+}
+
+/// A program that is debugged, in the folder of the crate.
+fn write_a_program(name: &str, text: &str) -> PathBuf {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target")
         .join("dap-real");
     std::fs::create_dir_all(&folder).expect("the folder is made");
-    let path = folder.join("program.py");
-    std::fs::write(&path, PROGRAM).expect("the program is written");
+    let path = folder.join(name);
+    std::fs::write(&path, text).expect("the program is written");
     path
 }
 
 /// The breakpoints of the editor, by the address of the file they are in.
-type Breakpoints = Vec<(String, Vec<(u32, Option<String>)>)>;
+type Breakpoints = Vec<(String, Vec<BreakpointRequest>)>;
 
 /// Pumps the session until something is true, and gives up after a while.
 fn until(
@@ -130,7 +153,7 @@ fn the_program_stops_at_the_breakpoint_of_a_real_adapter() {
     // the file. The session turns them into paths for the adapter.
     let breakpoints = vec![(
         codeweaver_lsp::protocol::file_uri(&program),
-        vec![(LINE, None)],
+        vec![BreakpointRequest::every_time(LINE)],
     )];
 
     until(&mut debugger, &breakpoints, "stop", |debugger| {
@@ -186,6 +209,192 @@ fn the_program_stops_at_the_breakpoint_of_a_real_adapter() {
             .any(|line| line.contains("ptvsd") || line.contains("debugpy")),
         "the panel shows only what is for the person: {:?}",
         debugger.output
+    );
+
+    debugger.client.shutdown();
+}
+
+/// The program stops at the third hit when the breakpoint says so.
+///
+/// This is the one thing the adapter of the tests could never show: whether a
+/// real adapter works the hit condition out at all. debugpy does: the program
+/// comes to the line six times, and it stops at the third one — the variable
+/// of the loop says which turn it is.
+#[test]
+fn the_program_stops_at_the_third_hit_when_the_breakpoint_says_so() {
+    let Some(python) = python() else {
+        return;
+    };
+    let program = write_the_loop();
+    let config = AdapterConfig::new(
+        python,
+        vec!["-m".to_owned(), "debugpy.adapter".to_owned()],
+    );
+    let mut debugger = Debugger::start(&config, &program).expect("the session starts");
+
+    let breakpoints = vec![(
+        codeweaver_lsp::protocol::file_uri(&program),
+        vec![BreakpointRequest {
+            line: LINE,
+            condition: None,
+            hit_condition: Some("3".to_owned()),
+        }],
+    )];
+
+    until(&mut debugger, &breakpoints, "stop", |debugger| {
+        debugger.state == DebugState::Stopped
+    });
+    until(&mut debugger, &breakpoints, "variables", |debugger| {
+        !debugger.variables.is_empty()
+    });
+
+    // The turn of the loop says which hit the program stopped at: the third
+    // turn is the one where `i` is 2.
+    let i = debugger
+        .variables
+        .iter()
+        .find(|variable| variable.name == "i")
+        .expect("the variable of the loop is there");
+    assert_eq!(
+        i.value, "2",
+        "the program stopped at the third hit, not at the first: {:?}",
+        debugger.variables
+    );
+
+    // The program runs on, and it does not stop again: the hit condition
+    // says that only the third hit stops it.
+    debugger
+        .client
+        .continue_(debugger.thread_id)
+        .expect("the program runs on");
+    until(&mut debugger, &breakpoints, "end", |debugger| {
+        debugger.state == DebugState::Finished
+    });
+
+    debugger.client.shutdown();
+}
+
+/// The names of the frame are offered for the debug console.
+///
+/// The names that are in scope are the adapter's business, and the adapter
+/// only offers them when it is asked in the right way: the place of the
+/// caret and the frame have to go with the question. This is the check that
+/// shows the editor asks the way a real adapter expects — the adapter of the
+/// tests cannot show it, because it is written by the same hand as the
+/// client.
+#[test]
+fn the_names_of_the_frame_are_offered_for_the_console() {
+    let Some(python) = python() else {
+        return;
+    };
+    let program = write_the_program();
+    let config = AdapterConfig::new(
+        python,
+        vec!["-m".to_owned(), "debugpy.adapter".to_owned()],
+    );
+    let mut debugger = Debugger::start(&config, &program).expect("the session starts");
+
+    let breakpoints = vec![(
+        codeweaver_lsp::protocol::file_uri(&program),
+        vec![BreakpointRequest::every_time(LINE)],
+    )];
+
+    until(&mut debugger, &breakpoints, "stop", |debugger| {
+        debugger.state == DebugState::Stopped
+    });
+    until(&mut debugger, &breakpoints, "stack", |debugger| {
+        !debugger.frames.is_empty()
+    });
+
+    // The console asks about the word "tot": the caret is after it, and the
+    // names are asked for in the frame that is picked.
+    debugger
+        .ask_for_completions("tot", 4)
+        .expect("there is a frame to ask about")
+        .expect("the question goes through");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let names = loop {
+        let answers = debugger.drain_completions();
+        if let Some(answer) = answers.into_iter().next() {
+            break answer.expect("the adapter answered");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the names did not come:\n{}",
+            debugger.output.join("\n")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // The name of the variable of the frame is one of the names on offer.
+    let labels: Vec<&str> = names.iter().map(|name| name.label.as_str()).collect();
+    assert!(
+        labels.contains(&"total"),
+        "the adapter offers the names of the frame: {labels:?}"
+    );
+
+    // The word that is to be replaced is the one before the caret.
+    let total = names
+        .iter()
+        .find(|name| name.label == "total")
+        .expect("the name is there");
+    assert_eq!(
+        total.replaced_word(),
+        Some((0, 3)),
+        "the word before the caret is the one to be replaced"
+    );
+
+    debugger.client.shutdown();
+}
+
+/// The hits of a breakpoint are counted.
+///
+/// The adapter says which breakpoints the program stopped at, by the numbers
+/// it gave them; the editor counts the hits of those breakpoints and of no
+/// other. The program comes to the line six times, so the breakpoint was hit
+/// six times.
+#[test]
+fn the_hits_of_a_breakpoint_are_counted() {
+    let Some(python) = python() else {
+        return;
+    };
+    let program = write_the_loop();
+    let config = AdapterConfig::new(
+        python,
+        vec!["-m".to_owned(), "debugpy.adapter".to_owned()],
+    );
+    let mut debugger = Debugger::start(&config, &program).expect("the session starts");
+
+    let breakpoints = vec![(
+        codeweaver_lsp::protocol::file_uri(&program),
+        vec![BreakpointRequest::every_time(LINE)],
+    )];
+
+    // The program is let run until it is over: it stops at the breakpoint
+    // six times, and every stop is let go.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while debugger.state != DebugState::Finished {
+        assert!(
+            Instant::now() < deadline,
+            "the program did not end:\n{}",
+            debugger.output.join("\n")
+        );
+        debugger.pump(&breakpoints);
+        if debugger.state == DebugState::Stopped {
+            debugger
+                .client
+                .continue_(debugger.thread_id)
+                .expect("the program runs on");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The breakpoint was hit once per turn of the loop.
+    let counts: Vec<u64> = debugger.hit_counts().values().copied().collect();
+    assert!(
+        counts.contains(&6),
+        "the breakpoint was hit six times: {counts:?}"
     );
 
     debugger.client.shutdown();

@@ -131,7 +131,7 @@ pub struct SourceBreakpoint {
     /// `3` means that the program stops the third time it comes to that line.
     /// This is the adapter's business: the editor only says what the person
     /// asked for.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hitCondition", skip_serializing_if = "Option::is_none")]
     pub hit_condition: Option<String>,
 }
 
@@ -157,7 +157,7 @@ pub struct Breakpoint {
     ///
     /// The adapter says it only when it wants to; the editor counts the hits
     /// by itself when the adapter does not.
-    #[serde(default)]
+    #[serde(rename = "hitCount", default)]
     pub hit_count: Option<u64>,
 }
 
@@ -282,6 +282,55 @@ impl Variable {
         match self.type_.as_ref() {
             Some(kind) => format!("{}: {} = {}", self.name, kind, self.value),
             None => format!("{} = {}", self.name, self.value),
+        }
+    }
+}
+
+/// One completion the adapter offers for the debug console.
+///
+/// The names that are in scope are the adapter's business: it is the one that
+/// knows the language of the program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionItem {
+    /// The name of the thing that is offered.
+    pub label: String,
+    /// The text to put into the line, when the adapter says something else
+    /// than the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// What kind of thing it is: `function`, `field`, `class`, `keyword`.
+    ///
+    /// The protocol writes the kind under the name `type`, and `type` is a
+    /// word Rust gives to something else: the field is called `kind` here and
+    /// is written out under the name of the protocol.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Where the word that is to be replaced begins, counted from the start of
+    /// the text that was asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
+    /// How long the word that is to be replaced is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<u32>,
+}
+
+impl CompletionItem {
+    /// The text that goes into the line when the item is picked.
+    ///
+    /// Most adapters say nothing but the name, and then the name is what goes
+    /// in.
+    pub fn insert_text(&self) -> &str {
+        self.text.as_deref().unwrap_or(self.label.as_str())
+    }
+
+    /// The word that is to be replaced: where it begins and how long it is.
+    ///
+    /// Nothing means the adapter did not say, and the editor has to work the
+    /// word out itself.
+    pub fn replaced_word(&self) -> Option<(u32, u32)> {
+        match (self.start, self.length) {
+            (Some(start), Some(length)) => Some((start, length)),
+            _ => None,
         }
     }
 }
@@ -496,5 +545,37 @@ mod tests {
         let arguments = request.to_arguments();
         assert_eq!(arguments["args"], json!(["--fast", "in.txt"]));
         assert_eq!(arguments["program"], "main.py", "the program is unchanged");
+    }
+
+    #[test]
+    fn a_completion_is_read_with_its_kind_and_its_place() {
+        let item: CompletionItem =
+            serde_json::from_str(r#"{"label":"total","type":"field","start":0,"length":3}"#)
+                .expect("the completion is read");
+        assert_eq!(item.label, "total");
+        assert_eq!(item.kind.as_deref(), Some("field"));
+        assert_eq!(item.replaced_word(), Some((0, 3)));
+        assert_eq!(item.insert_text(), "total");
+    }
+
+    #[test]
+    fn a_completion_with_a_text_of_its_own_says_what_goes_in() {
+        let item: CompletionItem =
+            serde_json::from_str(r#"{"label":"total","text":"total()","type":"function"}"#)
+                .expect("the completion is read");
+        assert_eq!(item.insert_text(), "total()");
+    }
+
+    #[test]
+    fn a_completion_that_says_nothing_about_the_word_leaves_it_to_the_editor() {
+        let item: CompletionItem = serde_json::from_str(r#"{"label":"total"}"#)
+            .expect("the completion is read");
+        assert_eq!(item.start, None);
+        assert_eq!(item.length, None);
+        assert_eq!(
+            item.replaced_word(),
+            None,
+            "the editor has to work the word out itself"
+        );
     }
 }

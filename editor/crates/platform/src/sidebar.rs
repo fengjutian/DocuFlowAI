@@ -58,6 +58,10 @@ pub enum Action {
     ToggleBreakpoint(u32),
     /// A directory of the tree is opened, or closed.
     ToggleDirectory(PathBuf),
+    /// An extension is switched on, or off.
+    ///
+    /// The id is the one the extension is known by: `publisher.name`.
+    ToggleExtension(String),
 }
 
 /// One row of the side bar.
@@ -152,7 +156,10 @@ fn kind_of(action: &Action) -> Option<file_icons::Kind> {
     match action {
         Action::OpenFile(path) => Some(file_icons::Kind::of(path)),
         Action::OpenFileAt { path, .. } => Some(file_icons::Kind::of(path)),
-        Action::None | Action::ToggleBreakpoint(_) | Action::ToggleDirectory(_) => None,
+        Action::None
+        | Action::ToggleBreakpoint(_)
+        | Action::ToggleDirectory(_)
+        | Action::ToggleExtension(_) => None,
     }
 }
 

@@ -174,8 +174,10 @@ mod tests {
 
     #[test]
     fn a_program_that_is_not_there_cannot_be_started() {
-        let error = Client::start("this-program-is-not-there-at-all", &[])
-            .expect_err("there is no such program");
+        let error = match Client::start("this-program-is-not-there-at-all", &[]) {
+            Ok(_) => panic!("there is no such program"),
+            Err(error) => error,
+        };
         assert!(matches!(error, HostError::Spawn(_)), "got {error:?}");
     }
 }

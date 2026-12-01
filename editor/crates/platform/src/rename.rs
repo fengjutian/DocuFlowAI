@@ -196,6 +196,41 @@ impl RenameBox {
         self.caret = self.current.len();
     }
 
+    /// Replaces a part of the text with something else.
+    ///
+    /// `start` and `length` say which part of the text is to be replaced, and
+    /// they are counted in bytes. A place that is not there is not replaced:
+    /// the text is the person's, and half of it is better than none of it.
+    ///
+    /// The caret goes to the end of what was put in: the text is something the
+    /// user is looking at, and the caret is where they go on from there.
+    pub fn replace(&mut self, start: usize, length: usize, text: &str) {
+        if start > self.current.len() {
+            // The place is past the end of the text: there is nothing to
+            // replace, and the text stays as it is.
+            return;
+        }
+        let start = self.back_to_a_boundary(start);
+        let end = self.back_to_a_boundary((start + length).min(self.current.len()));
+        self.current.replace_range(start..end, text);
+        self.caret = start + text.len();
+    }
+
+    /// Moves a place back to the start of the character it is in.
+    ///
+    /// A place in the middle of a character is not a place: the text is cut
+    /// at the places between the characters, and nowhere else.
+    fn back_to_a_boundary(&self, place: usize) -> usize {
+        if place >= self.current.len() {
+            return self.current.len();
+        }
+        let mut place = place;
+        while place > 0 && !self.current.is_char_boundary(place) {
+            place -= 1;
+        }
+        place
+    }
+
     /// Gives a key to the box.
     ///
     /// The keys that move the caret and change the text are the ones of the
@@ -324,6 +359,24 @@ pub fn word_at_caret(buffer: &Buffer, caret: usize) -> Option<(usize, usize)> {
 mod tests {
     use super::*;
     use codeweaver_lsp::protocol::{Position, Range, TextEdit};
+
+    #[test]
+    fn a_part_of_the_text_is_replaced() {
+        let mut box_ = RenameBox::message("名字");
+        box_.set_text("x = tot");
+        box_.replace(4, 3, "total");
+        assert_eq!(box_.text(), "x = total");
+        assert_eq!(box_.caret(), 9, "the caret goes after what was put in");
+    }
+
+    #[test]
+    fn a_part_that_is_not_there_is_not_replaced() {
+        let mut box_ = RenameBox::message("名字");
+        box_.set_text("total");
+        // The text is shorter than the place that is named: the text stays.
+        box_.replace(40, 3, "sum");
+        assert_eq!(box_.text(), "total");
+    }
 
     #[test]
     fn the_name_under_the_caret_is_found() {

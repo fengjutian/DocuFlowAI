@@ -51,7 +51,8 @@ use std::{ops::Range, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant
 use anyhow::{Context, Result};
 use codeweaver_agent_acp::ToolStatus;
 use codeweaver_agent_ui::{ContextItem, HunkDecision};
-use codeweaver_dap::AdapterConfig;
+use codeweaver_dap::protocol::CompletionItem;
+use codeweaver_dap::{AdapterConfig, DapError};
 use codeweaver_editor_core::Editor;
 use codeweaver_lsp::{
     Client as LspClient, LspEvent, ServerConfig,
@@ -60,6 +61,7 @@ use codeweaver_lsp::{
 use codeweaver_render::{
     Color, FrameScene, Point, Rect, Renderer, RendererError, Size, TextFamily, TextStyle,
 };
+use codeweaver_extensions as extensions;
 use codeweaver_syntax::Language;
 use codeweaver_text::{Bias, TextOffset};
 use codeweaver_ui::TextMeasurer;
@@ -245,6 +247,11 @@ pub struct NativeApplication {
     /// The console is the expression box kept open: the transcript of the
     /// adapter, and a line to type into, the way a REPL works.
     console: Option<Console>,
+    /// The text of the question about the names that is on its way.
+    ///
+    /// One question at a time: a second one would come back after the first,
+    /// and the first answer is about a text that is not there any more.
+    completions_asked: Option<String>,
     /// The list that asks which configuration of `launch.json` to run.
     launch_picker: Option<launch::Picker>,
     /// The frame of the stack that was clicked on last, and when.
@@ -276,6 +283,21 @@ pub struct NativeApplication {
     /// open, the file tree is its tree and not the folder of the file that
     /// happens to be open.
     open_workspace: Option<workspace_file::Workspace>,
+    /// The extensions that were found, and which of them are on.
+    ///
+    /// The list is read once when the window starts and again when the person
+    /// switches one off: the folders of the extensions do not change under
+    /// the editor's feet.
+    extensions: Vec<extensions::Installed>,
+    /// Which extensions are switched off, and whether that is remembered.
+    ///
+    /// The file may be missing, which means every extension is on; a file
+    /// that cannot be written is said out loud when a switch is flipped.
+    extension_store: extensions::Store,
+    /// Where the switches are kept.
+    extension_store_path: Option<PathBuf>,
+    /// What could not be read while looking for the extensions.
+    extension_errors: Vec<String>,
     /// The box that asks for the path of the folder to add to the workspace.
     ///
     /// The path is a text, so the box is the one that asks for a name.
@@ -427,6 +449,12 @@ pub struct NativeApplication {
     /// test that opens an empty window must not read or write the session of
     /// the person who runs the tests.
     session_path: Option<PathBuf>,
+    /// The title the window was last given.
+    ///
+    /// The title is set on the window only when it changes: a window system
+    /// that is told the same title sixty times a second is a window system
+    /// that is being wasted.
+    last_title: Option<String>,
     /// Whether the keyboard is on the activity bar.
     ///
     /// The keyboard is on one thing at a time: the terminal has it, the find
@@ -775,6 +803,7 @@ impl NativeApplication {
             breakpoint_question: BreakpointQuestion::Condition,
             debug_expression: None,
             console: None,
+            completions_asked: None,
             launch_picker: None,
             last_frame_click: None,
             breakpoint_box_line: None,
@@ -783,6 +812,10 @@ impl NativeApplication {
             groups,
             tree,
             open_workspace: None,
+            extensions: Vec::new(),
+            extension_store: extensions::Store::default(),
+            extension_store_path: None,
+            extension_errors: Vec::new(),
             add_folder_box: None,
             remove_root_box: None,
             detector,
@@ -820,6 +853,7 @@ impl NativeApplication {
             settings_in_force: workspace_settings::Resolved::default(),
             zoom_path,
             session_path: None,
+            last_title: None,
             activity_focus: false,
         };
 
@@ -839,6 +873,9 @@ impl NativeApplication {
         if let Some(path) = workspace_file_to_open {
             application.open_the_workspace(&path);
         }
+        // The extensions are read once the project is known: the folder of the
+        // project is one of the places they are looked for.
+        application.load_extensions();
 
         // What happened while the editor started is in the log too: a run
         // that failed to start is the run one wants to read about most.
@@ -1795,6 +1832,86 @@ impl NativeApplication {
         }
     }
 
+    /// Reads the extensions that are installed, and which of them are on.
+    ///
+    /// Two folders are looked at: the one of the user and the one of the
+    /// project. The list is kept, because the side bar shows it and the
+    /// switches change it; reading it again on every frame would be a walk of
+    /// the disk sixty times a second.
+    fn load_extensions(&mut self) {
+        let mut folders = Vec::new();
+        if let Some(user) = extensions::user_folder() {
+            folders.push(user);
+        }
+        if let Some(root) = self.the_root_of_the_project() {
+            folders.push(extensions::project_folder(&root));
+        }
+        self.load_extensions_from(folders);
+    }
+
+    /// Reads the extensions of the folders that are given.
+    ///
+    /// The switches are read first: an extension is on unless the file says
+    /// it is off.
+    fn load_extensions_from(&mut self, folders: Vec<PathBuf>) {
+        let path = self
+            .extension_store_path
+            .clone()
+            .or_else(extensions::user_path);
+        let mut errors = Vec::new();
+        if let Some(path) = path {
+            let loaded = extensions::read_store(&path);
+            self.extension_store = loaded.store;
+            errors.extend(loaded.errors);
+            self.extension_store_path = Some(path);
+        }
+        let discovery = extensions::discover(&folders, &self.extension_store.disabled);
+        self.extensions = discovery.extensions;
+        errors.extend(discovery.errors);
+        self.extension_errors = errors;
+    }
+
+    /// Switches an extension on or off, and remembers it.
+    ///
+    /// The switch is written at once: a switch that is only in the memory is
+    /// a switch the next start forgets, and the person has no way to know.
+    fn toggle_extension(&mut self, id: &str) {
+        let Some(installed) = self
+            .extensions
+            .iter_mut()
+            .find(|installed| installed.manifest.id() == id)
+        else {
+            self.status = Some(format!("没有叫 {id} 的扩展"));
+            return;
+        };
+        if installed.enabled {
+            self.extension_store.disable(id);
+        } else {
+            self.extension_store.enable(id);
+        }
+        installed.enabled = !installed.enabled;
+        let now = if installed.enabled { "启用了" } else { "停用了" };
+        let name = installed.manifest.display_name.clone();
+        if let Some(path) = self.extension_store_path.clone()
+            && let Err(said) = extensions::write_store(&path, &self.extension_store)
+        {
+            self.status = Some(format!("{now} {name}，但没有记住：{said}"));
+            return;
+        }
+        self.status = Some(format!("{now} {name}"));
+    }
+
+    /// The folder a person puts an extension in, for an empty list to name.
+    fn extension_folder_hint(&self) -> String {
+        if let Some(root) = self.the_root_of_the_project() {
+            return extensions::project_folder(&root).display().to_string();
+        }
+        match extensions::user_folder() {
+            Some(folder) => folder.display().to_string(),
+            None => "把扩展放进 ~/.config/CodeWeaver/extensions".to_owned(),
+        }
+    }
+
     /// The folder the project is in: the first root of the tree of files, or
     /// the folder of the file that is open.
     fn the_root_of_the_project(&self) -> Option<PathBuf> {
@@ -2491,6 +2608,10 @@ impl NativeApplication {
                 if let Some(tree) = self.tree.as_mut() {
                     tree.toggle(path);
                 }
+            }
+            SideBarAction::ToggleExtension(id) => {
+                let id = id.clone();
+                self.toggle_extension(&id);
             }
         }
     }
@@ -5007,6 +5128,37 @@ impl NativeApplication {
         }
     }
 
+    /// The title of the window: the file that is on screen, and the editor.
+    ///
+    /// The window system shows it on the title bar and in the task bar, so a
+    /// file that is open is recognisable without looking at the window.
+    fn window_title(&self) -> String {
+        let pane = &self.panes[front_tab(&self.groups)];
+        let name = match pane.document.as_ref() {
+            Some(document) => document
+                .path()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "untitled".to_owned()),
+            None => "untitled".to_owned(),
+        };
+        let marker = if pane.is_dirty() { "● " } else { "" };
+        match self.open_workspace.as_ref() {
+            Some(workspace) => format!("{marker}{name} — {} — CodeWeaver", workspace.name),
+            None => format!("{marker}{name} — CodeWeaver"),
+        }
+    }
+
+    /// The name of a language, for the status bar.
+    fn language_of_the_open_file(&self) -> &'static str {
+        let pane = &self.panes[front_tab(&self.groups)];
+        let language = pane
+            .document
+            .as_ref()
+            .and_then(|document| Language::from_path(document.path()));
+        language_label(language)
+    }
+
     /// What the status bar at the bottom of the window says.
     ///
     /// The left says what is open and what is wrong with it, the middle says
@@ -5015,55 +5167,72 @@ impl NativeApplication {
     fn status_bar_text(&self) -> StatusBar {
         let pane = &self.panes[front_tab(&self.groups)];
         let (line, column) = self.caret_position();
-        // A window that is split says which of its columns has the keyboard.
-        let columns = self.groups.len();
-        let mut place = if columns > 1 {
-            format!(" · 栏 {}/{}", self.groups.active() + 1, columns)
-        } else {
-            String::new()
-        };
-        // A window that is divided downwards says so: the columns are not all
-        // in one row, and the number alone does not say that.
-        if self.groups.has_stacked() {
-            place.push_str(" · 上下分栏");
+
+        // The left says where the program is and what is wrong with the file:
+        // the same things VS Code puts there. The path of the file is not
+        // repeated here — it is on the tab, in the breadcrumbs and in the
+        // window title, and a path that long pushes everything else out.
+        let mut left = String::new();
+        if let Some(name) = self.current_branch.as_deref() {
+            left.push_str(&format!("分支 {name}"));
         }
-        // A workspace says which one is open: the tree of files is its tree.
-        // The number of its folders is said too: the folders are what the
-        // workspace is made of, and they can be added and taken out.
-        let workspace = match self.open_workspace.as_ref() {
-            Some(workspace) => format!(
-                " · 工作区 {} · {} 个文件夹",
+        if pane.errors > 0 || pane.warnings > 0 {
+            if !left.is_empty() {
+                left.push_str("  ");
+            }
+            left.push_str(&format!("✕ {}  ⚠ {}", pane.errors, pane.warnings));
+        }
+        if let Some(workspace) = self.open_workspace.as_ref() {
+            if !left.is_empty() {
+                left.push_str("  ");
+            }
+            left.push_str(&format!(
+                "工作区 {} · {} 个文件夹",
                 workspace.name,
                 workspace.roots.len()
-            ),
-            None => String::new(),
-        };
-        // The branch the repository is on is said first: where the program
-        // is, is something a person has to see without asking.
-        let branch = match self.current_branch.as_deref() {
-            Some(name) => format!("分支 {name} · "),
-            None => String::new(),
-        };
+            ));
+        }
+        if pane.degraded {
+            if !left.is_empty() {
+                left.push_str("  ");
+            }
+            left.push_str("降级（文件太大，不高亮）");
+        }
+
+        // The middle says the last thing the editor did. The state of the
+        // buffer (version, input method, undo) is what the developer panel is
+        // for: a person reading a status bar is not reading a debug screen.
+        let middle = self.status.clone().unwrap_or_default();
+
+        // The right says where the caret is, what the file is, how it is
+        // written and how big the text is — in that order, the way VS Code
+        // reads.
+        let mut right = format!(
+            "行 {line}，列 {column}  {}",
+            self.language_of_the_open_file()
+        );
+        right.push_str("  UTF-8");
+        if self.settings_in_force.from_the_workspace {
+            right.push_str(&format!("  {}（工作区定的）", self.zoom.label()));
+        } else {
+            right.push_str(&format!("  {}", self.zoom.label()));
+        }
+        if self.groups.len() > 1 {
+            right.push_str(&format!(
+                "  第 {}/{} 栏",
+                self.groups.active() + 1,
+                self.groups.len()
+            ));
+        }
+        // A window that is divided downwards says so: the number alone does
+        // not say that the columns are not all in one row.
+        if self.groups.has_stacked() {
+            right.push_str("  上下分栏");
+        }
         StatusBar {
-            left: format!("{branch}{}", self.status_line()),
-            middle: format!(
-                "Buffer v{} · IME {} · Undo {} · Redo {} · 光标 {}",
-                pane.editor.version(),
-                if self.input.ime_enabled() { "ON" } else { "READY" },
-                pane.editor.can_undo(),
-                pane.editor.can_redo(),
-                pane.editor.cursor_count(),
-            ),
-            // A size that the workspace has fixed says so: the person has to
-            // know that changing it does nothing.
-            right: format!(
-                "行 {line}，列 {column} · {}{place}{workspace}",
-                if self.settings_in_force.from_the_workspace {
-                    format!("{}（工作区定的）", self.zoom.label())
-                } else {
-                    self.zoom.label()
-                }
-            ),
+            left,
+            middle,
+            right,
         }
     }
 
@@ -5191,10 +5360,36 @@ impl NativeApplication {
                 }
                 sidebar::list_rows(panel, rows)
             }
-            Activity::Extensions => sidebar::list_rows(panel, vec![sidebar::Row::text(
-                "扩展",
-                "扩展生态是 V0.9.0 的事，这一版还没有",
-            )]),
+            Activity::Extensions => {
+                if self.extensions.is_empty() {
+                    let detail = match self.extension_errors.first() {
+                        Some(error) => error.clone(),
+                        None => format!("把扩展放进 {}", self.extension_folder_hint()),
+                    };
+                    return sidebar::list_rows(
+                        panel,
+                        vec![sidebar::Row::text("没有装扩展", detail)],
+                    );
+                }
+                let rows = self
+                    .extensions
+                    .iter()
+                    .map(|installed| sidebar::Row {
+                        title: installed.manifest.display_name.clone(),
+                        detail: format!(
+                            "{} · {}",
+                            installed.manifest.version,
+                            if installed.enabled { "开着" } else { "停用" }
+                        ),
+                        depth: 0,
+                        directory: false,
+                        expanded: false,
+                        action: SideBarAction::ToggleExtension(installed.manifest.id()),
+                        rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                    })
+                    .collect();
+                sidebar::list_rows(panel, rows)
+            }
         }
     }
 
@@ -6171,14 +6366,55 @@ impl NativeApplication {
             }
             ConsoleCommand::Close => {
                 self.console = None;
+                self.completions_asked = None;
                 self.status = Some("控制台关掉了".to_owned());
             }
             ConsoleCommand::Evaluate(expression) => {
                 self.console = Some(console);
                 self.evaluate_the_expression(&expression);
             }
+            ConsoleCommand::AskForCompletions { text, column } => {
+                self.console = Some(console);
+                self.ask_for_the_names(&text, column);
+            }
         }
         true
+    }
+
+    /// Asks the adapter what names it offers for the text of the console.
+    ///
+    /// The names that are in scope are the adapter's business: it is the one
+    /// that knows the language of the program.
+    ///
+    /// One question at a time: a second one would come back after the first,
+    /// and the first answer is about a text that is not there any more. The
+    /// question that is on its way is asked again when it comes back and the
+    /// text has changed in the meantime.
+    fn ask_for_the_names(&mut self, text: &str, column: u32) {
+        let Some(debug) = self.debug.as_mut() else {
+            return;
+        };
+        // The names are the names of a frame, and there is no frame while the
+        // program runs: there is nothing to ask about.
+        if debug.state != DebugState::Stopped {
+            // The question that was on its way is of no use now, and it must
+            // not keep the next one from being asked.
+            self.completions_asked = None;
+            return;
+        }
+        // One question at a time: a second one would come back after the
+        // first, and the first answer is about a text that is not there any
+        // more. The question that is on its way is asked again when it comes
+        // back and the text has changed in the meantime.
+        if self.completions_asked.is_some() {
+            return;
+        }
+        match debug.ask_for_completions(text, column) {
+            Some(Ok(())) => self.completions_asked = Some(text.to_owned()),
+            Some(Err(error)) => self.status = Some(format!("补全问不了：{error}")),
+            // There is no frame yet: the stack has not been read.
+            None => {}
+        }
     }
 
     /// The address of the file that is on screen.
@@ -6482,6 +6718,8 @@ impl NativeApplication {
                 // The counts are of the session: a new session starts the
                 // counting again, even though the breakpoints are still there.
                 self.breakpoints.forget_the_hit_counts();
+                // The question about the names is of the session before.
+                self.completions_asked = None;
                 let mut said = format!("调试「{name}」起了，等适配器说准备好了");
                 for line in &warning {
                     said.push_str(&format!("；{line}"));
@@ -6622,6 +6860,8 @@ impl NativeApplication {
         };
         let _ = debug.client.terminate();
         debug.client.shutdown();
+        // The question that was on its way is of no use now.
+        self.completions_asked = None;
         self.status = Some("调试结束了".to_owned());
     }
 
@@ -6664,23 +6904,73 @@ impl NativeApplication {
         // The breakpoints are read before the session is borrowed: the
         // session hands them to the adapter when it says it is ready.
         let breakpoints = self.breakpoints.all_with_conditions();
-        let Some(debug) = self.debug.as_mut() else {
-            return false;
+        let (changed, answers) = {
+            let Some(debug) = self.debug.as_mut() else {
+                return false;
+            };
+            let changed = debug.pump(&breakpoints);
+            // The session counts the hits: the adapter says which breakpoints the
+            // program stopped at, and the session keeps the count of each of them.
+            // The counts are put where the window can show them.
+            let counts: Vec<(String, u32, u64)> = debug
+                .hit_counts()
+                .iter()
+                .map(|((path, line), count)| (path.clone(), *line, *count))
+                .collect();
+            for (path, line, count) in counts {
+                let uri = codeweaver_lsp::protocol::file_uri(std::path::Path::new(&path));
+                self.breakpoints.set_hit_count(&uri, line, count);
+            }
+            (changed, debug.drain_completions())
         };
-        let changed = debug.pump(&breakpoints);
-        // The session counts the hits: the adapter says which breakpoints the
-        // program stopped at, and the session keeps the count of each of them.
-        // The counts are put where the window can show them.
-        let counts: Vec<(String, u32, u64)> = debug
-            .hit_counts()
-            .iter()
-            .map(|((path, line), count)| (path.clone(), *line, *count))
-            .collect();
-        for (path, line, count) in counts {
-            let uri = codeweaver_lsp::protocol::file_uri(std::path::Path::new(&path));
-            self.breakpoints.set_hit_count(&uri, line, count);
-        }
+        // The names the adapter offered for the console.
+        self.take_the_names(answers);
         changed
+    }
+
+    /// Puts the names the adapter offered into the console.
+    ///
+    /// The answer is about the text that was typed when it was asked for.
+    /// Another text now means the answer is of no use: it is thrown away, and
+    /// the new text is asked about.
+    fn take_the_names(&mut self, answers: Vec<Result<Vec<CompletionItem>, DapError>>) {
+        if answers.is_empty() {
+            return;
+        }
+        let asked = self.completions_asked.take();
+        for answer in answers {
+            match answer {
+                Ok(names) => {
+                    let current = self
+                        .console
+                        .as_ref()
+                        .map(|console| console.input().field().text().to_owned());
+                    if current.as_deref() == asked.as_deref() {
+                        if let Some(console) = self.console.as_mut() {
+                            console.set_suggestions(names);
+                        }
+                        continue;
+                    }
+                    // The text is another one now: the names that were asked
+                    // for are of no use, and the new text is asked about.
+                    let again = self
+                        .console
+                        .as_ref()
+                        .and_then(|console| console.what_to_ask());
+                    match again {
+                        Some((text, column)) => self.ask_for_the_names(&text, column),
+                        None => {
+                            if let Some(console) = self.console.as_mut() {
+                                console.close_suggestions();
+                            }
+                        }
+                    }
+                }
+                // The adapter said no: the reason is said out loud, or the
+                // person waits for names that are not coming.
+                Err(error) => self.status = Some(format!("补全问不了：{error}")),
+            }
+        }
     }
 
     /// Opens the panel that lists the commands.
@@ -6785,6 +7075,26 @@ impl NativeApplication {
     /// and the agent are doing, and what the log says.
     fn developer_lines(&self) -> Vec<DeveloperLine> {
         let mut lines = Vec::new();
+
+        // The state of the buffer was on the status bar until the bar was
+        // made to read like VS Code's: a version number and an undo flag are
+        // what a developer reads, not what a person edits with.
+        let pane = &self.panes[front_tab(&self.groups)];
+        lines.push(DeveloperLine::section("编辑器内部"));
+        lines.push(DeveloperLine::text(format!(
+            "Buffer v{} · IME {} · Undo {} · Redo {} · 光标 {}",
+            pane.editor.version(),
+            if self.input.ime_enabled() { "ON" } else { "READY" },
+            pane.editor.can_undo(),
+            pane.editor.can_redo(),
+            pane.editor.cursor_count(),
+        )));
+        lines.push(DeveloperLine::text(format!(
+            "第 {}/{} 栏 · 分屏 {} 栏",
+            self.groups.active() + 1,
+            self.groups.len(),
+            self.groups.len()
+        )));
 
         lines.push(DeveloperLine::section("开发模式"));
         if self.dev {
@@ -7824,6 +8134,15 @@ impl ApplicationHandler for NativeApplication {
                             condition.type_text(&text);
                         } else if let Some(expression) = self.debug_expression.as_mut() {
                             expression.type_text(&text);
+                        } else if let Some(mut console) = self.console.take() {
+                            // The console takes every key while it is open: the
+                            // composed text goes into it, and not into the
+                            // document behind it.
+                            let command = console.type_text(&text);
+                            self.console = Some(console);
+                            if let ConsoleCommand::AskForCompletions { text, column } = command {
+                                self.ask_for_the_names(&text, column);
+                            }
                         } else if let Some(search) = self.search.as_mut() {
                             search.type_text(&text);
                         } else if self.terminal_has_focus
@@ -8261,6 +8580,13 @@ impl ApplicationHandler for NativeApplication {
                 // The title of the side bar is worked out before the renderer
                 // is borrowed, like the rows are.
                 let sidebar_title = self.sidebar_title();
+                // The title of the window says which file is on screen: two
+                // editors open on the same machine are told apart by it.
+                let title = self.window_title();
+                if self.last_title.as_deref() != Some(title.as_str()) {
+                    window.set_title(&title);
+                    self.last_title = Some(title);
+                }
                 let badges = self.badges();
                 // The columns of the window: each of them shows a file of its
                 // own. They are worked out before the renderer is borrowed.
@@ -8348,6 +8674,25 @@ impl ApplicationHandler for NativeApplication {
             }
             _ => {}
         }
+    }
+}
+
+/// The name of a language, the way a person reads it in the status bar.
+///
+/// A file the editor has no grammar for is not a failure: it is text, and the
+/// bar says so.
+fn language_label(language: Option<Language>) -> &'static str {
+    match language {
+        Some(Language::Rust) => "Rust",
+        Some(Language::Python) => "Python",
+        Some(Language::JavaScript) => "JavaScript",
+        Some(Language::TypeScript) => "TypeScript",
+        Some(Language::Tsx) => "TypeScript React",
+        Some(Language::Json) => "JSON",
+        Some(Language::C) => "C",
+        Some(Language::Cpp) => "C++",
+        Some(Language::Go) => "Go",
+        None => "纯文本",
     }
 }
 
@@ -10304,8 +10649,21 @@ mod tests {
 
         let status = app.status_bar_text();
         assert!(status.right.contains("行 1，列 1"), "got {}", status.right);
-        assert!(status.middle.contains("Buffer v"), "got {}", status.middle);
-        assert!(status.left.contains("main.rs"), "got {}", status.left);
+        assert!(
+            status.right.contains("Rust"),
+            "the language is on the bar: got {}",
+            status.right
+        );
+        // The state of the buffer is what the developer panel is for: a
+        // status bar that says "Buffer v0 · IME READY" is a debug screen.
+        assert!(!status.middle.contains("Buffer v"), "got {}", status.middle);
+        // The name of the file is on the window, not in the status bar: the
+        // path is long and pushed everything else out.
+        assert!(
+            app.window_title().contains("main.rs"),
+            "got {}",
+            app.window_title()
+        );
 
         // The caret moves down: the status bar says so.
         app.panes[0].editor.set_carets(&[TextOffset(4)]);
@@ -11023,6 +11381,110 @@ mod tests {
                 .is_some_and(|status| status.contains("还没有断点")),
             "the editor has to say why: {:?}",
             app.status
+        );
+    }
+
+    #[test]
+    fn the_shift_of_the_key_asks_for_the_hit_condition() {
+        let mut app = app_with_file("breakpoint-hit-condition");
+        let uri = app.uri_of_the_open_file().expect("the file has an address");
+        app.toggle_breakpoint();
+
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert!(app.handle_breakpoint_box_key(&named(NamedKey::F9), None));
+        assert!(
+            app.breakpoint_box.is_some(),
+            "the box that asks for the hit condition is open"
+        );
+        assert_eq!(app.breakpoint_box_line, Some(1));
+        assert_eq!(app.breakpoint_question, BreakpointQuestion::HitCondition);
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|status| status.contains("第几次命中才停")),
+            "the editor has to say what it is asking: {:?}",
+            app.status
+        );
+        let _ = uri;
+    }
+
+    #[test]
+    fn a_hit_condition_that_is_written_is_remembered() {
+        let mut app = app_with_file("breakpoint-hit-condition-written");
+        let uri = app.uri_of_the_open_file().expect("the file has an address");
+        app.toggle_breakpoint();
+
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        app.handle_breakpoint_box_key(&named(NamedKey::F9), None);
+        app.modifiers = ModifiersState::default();
+        app.handle_breakpoint_box_key(&character("3"), Some("3"));
+        app.handle_breakpoint_box_key(&named(NamedKey::Enter), None);
+
+        assert_eq!(
+            app.breakpoints.hit_condition_of(&uri, 1),
+            Some("3"),
+            "the third hit is the one that stops the program"
+        );
+        assert!(app.breakpoint_box.is_none(), "the box is closed");
+    }
+
+    #[test]
+    fn the_condition_and_the_hit_condition_do_not_take_each_other_away() {
+        let mut app = app_with_file("breakpoint-condition-and-hit");
+        let uri = app.uri_of_the_open_file().expect("the file has an address");
+        app.toggle_breakpoint();
+
+        // The condition is written.
+        app.modifiers = ModifiersState::CONTROL;
+        app.handle_breakpoint_box_key(&named(NamedKey::F9), None);
+        app.modifiers = ModifiersState::default();
+        app.handle_breakpoint_box_key(&character("c"), Some("c"));
+        app.handle_breakpoint_box_key(&named(NamedKey::Enter), None);
+
+        // The hit condition is written too.
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        app.handle_breakpoint_box_key(&named(NamedKey::F9), None);
+        app.modifiers = ModifiersState::default();
+        app.handle_breakpoint_box_key(&character("3"), Some("3"));
+        app.handle_breakpoint_box_key(&named(NamedKey::Enter), None);
+
+        assert_eq!(app.breakpoints.condition_of(&uri, 1), Some("c"));
+        assert_eq!(app.breakpoints.hit_condition_of(&uri, 1), Some("3"));
+    }
+
+    #[test]
+    fn the_side_bar_says_how_many_times_the_breakpoint_was_hit() {
+        let mut app = app_with_file("breakpoint-hit-count");
+        let uri = app.uri_of_the_open_file().expect("the file has an address");
+        app.toggle_breakpoint();
+        app.breakpoints.set_hit_count(&uri, 1, 3);
+        app.sidebar.section = activity_bar::Activity::Debug;
+
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        let row = rows
+            .iter()
+            .find(|row| row.title.contains("第 1 行"))
+            .expect("the breakpoint is in the list");
+        assert!(
+            row.detail.contains("命中 3 次"),
+            "the count is said: {}",
+            row.detail
+        );
+    }
+
+    #[test]
+    fn the_breakpoint_in_the_margin_says_how_many_times_it_was_hit() {
+        let mut app = app_with_file("breakpoint-hit-mark");
+        let uri = app.uri_of_the_open_file().expect("the file has an address");
+        app.toggle_breakpoint();
+        app.breakpoints.set_hit_count(&uri, 1, 3);
+
+        let marks = app.breakpoint_marks_of(&uri);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(
+            marks[0].hit_count,
+            Some(3),
+            "the margin says how many times the breakpoint was hit"
         );
     }
 
@@ -11776,9 +12238,9 @@ mod tests {
 
         let status = app.status_bar_text();
         assert!(
-            status.right.contains("工作区 project"),
+            status.left.contains("工作区 project"),
             "got {}",
-            status.right
+            status.left
         );
     }
 
@@ -11951,9 +12413,9 @@ mod tests {
 
         let status = app.status_bar_text();
         assert!(
-            status.right.contains("2 个文件夹"),
+            status.left.contains("2 个文件夹"),
             "got {}",
-            status.right
+            status.left
         );
     }
 
@@ -14070,7 +14532,7 @@ mod tests {
 
         // The status bar says which column has the keyboard.
         let status = app.status_bar_text();
-        assert!(status.right.contains("栏 4/4"), "got {}", status.right);
+        assert!(status.right.contains("4/4 栏"), "got {}", status.right);
     }
 
     #[test]
@@ -14206,7 +14668,7 @@ mod tests {
         assert_eq!(app.groups.active(), 0, "the column that was clicked has the keyboard");
         let status = app.status_bar_text();
         assert!(
-            status.right.contains("栏 1/2"),
+            status.right.contains("1/2 栏"),
             "the status bar says which column it is, got {}",
             status.right
         );
@@ -14761,6 +15223,73 @@ mod tests {
         assert!(app.console.is_none(), "the console is closed");
     }
 
+    /// A name the adapter offers.
+    fn offered(label: &str) -> CompletionItem {
+        CompletionItem {
+            label: label.to_owned(),
+            text: None,
+            kind: Some("field".to_owned()),
+            start: Some(0),
+            length: Some(1),
+        }
+    }
+
+    #[test]
+    fn the_names_of_the_adapter_go_into_the_console() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.console = Some(Console::new());
+        // The person types a word, and the adapter is asked about it.
+        assert!(app.handle_console_key(&character("t"), Some("t")));
+        app.completions_asked = Some("t".to_owned());
+
+        app.take_the_names(vec![Ok(vec![offered("total")])]);
+
+        let console = app.console.as_ref().expect("the console is open");
+        assert_eq!(console.suggestions().len(), 1, "the name is there");
+        assert_eq!(console.suggestions()[0].label, "total");
+    }
+
+    #[test]
+    fn the_names_of_an_old_text_are_thrown_away() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.console = Some(Console::new());
+        assert!(app.handle_console_key(&character("t"), Some("t")));
+        // The question was asked for "t", and the person typed on.
+        app.completions_asked = Some("t".to_owned());
+        assert!(app.handle_console_key(&character("o"), Some("o")));
+
+        app.take_the_names(vec![Ok(vec![offered("total")])]);
+
+        let console = app.console.as_ref().expect("the console is open");
+        assert!(
+            console.suggestions().is_empty(),
+            "the answer is about the old text: it is of no use"
+        );
+    }
+
+    #[test]
+    fn the_adapter_is_not_asked_without_a_session() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.console = Some(Console::new());
+        assert!(app.handle_console_key(&character("t"), Some("t")));
+        assert!(
+            app.completions_asked.is_none(),
+            "no session, no question, and no complaint either"
+        );
+    }
+
+    #[test]
+    fn the_reason_the_adapter_gave_is_said_out_loud() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.console = Some(Console::new());
+        app.take_the_names(vec![Err(DapError::Remote {
+            message: "这个线程已经跑起来了".to_owned(),
+        })]);
+        let said = app.status.clone().unwrap_or_default();
+        assert!(said.contains("补全问不了"), "got {said}");
+        assert!(said.contains("这个线程已经跑起来了"), "got {said}");
+    }
+
     #[test]
     fn another_panel_does_not_open_over_the_console() {
         let mut app = NativeApplication::new(None).expect("the application starts");
@@ -14892,5 +15421,96 @@ mod tests {
         assert!(app.handle_launch_key(&named(NamedKey::Escape)));
         assert!(app.launch_picker.is_none(), "the picker is closed");
         assert!(app.debug.is_none(), "nothing was started");
+    }
+
+    /// A project with one extension in its own folder.
+    fn a_project_with_an_extension(name: &str) -> (PathBuf, PathBuf) {
+        let directory = scratch_dir(name);
+        let extension = extensions::project_folder(&directory).join("one");
+        fs::create_dir_all(&extension).expect("the folder is made");
+        fs::write(
+            extension.join("extension.json"),
+            r#"{ "name": "one", "displayName": "One", "version": "1.0.0",
+                 "engines": { "codeweaver": ">=0.10.0" } }"#,
+        )
+        .expect("the manifest is written");
+        (directory, extension)
+    }
+
+    #[test]
+    fn the_extensions_section_lists_what_is_installed() {
+        let (directory, _) = a_project_with_an_extension("extensions-view");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+
+        assert_eq!(app.extensions.len(), 1);
+        assert!(app.extensions[0].enabled, "an extension is on by default");
+
+        app.sidebar.section = activity_bar::Activity::Extensions;
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "One");
+        assert!(rows[0].detail.contains("1.0.0"), "got {}", rows[0].detail);
+        assert!(rows[0].detail.contains("开着"), "got {}", rows[0].detail);
+    }
+
+    #[test]
+    fn an_extension_is_switched_off_and_the_switch_is_remembered() {
+        let (directory, _) = a_project_with_an_extension("extensions-toggle");
+        let store = directory.join("extensions.json");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(store.clone());
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+
+        app.toggle_extension("one");
+        assert!(!app.extensions[0].enabled, "the extension is off");
+        let loaded = extensions::read_store(&store);
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        assert!(loaded.store.is_disabled("one"), "the switch is on disk");
+
+        // Switching it on again takes the entry out of the file.
+        app.toggle_extension("one");
+        assert!(app.extensions[0].enabled);
+        let loaded = extensions::read_store(&store);
+        assert!(!loaded.store.is_disabled("one"));
+    }
+
+    #[test]
+    fn an_empty_extensions_section_says_where_to_put_one() {
+        let directory = scratch_dir("extensions-empty-section");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(Vec::new());
+        app.sidebar.section = activity_bar::Activity::Extensions;
+
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].title.contains("没有装扩展"), "got {}", rows[0].title);
+        assert!(
+            rows[0].detail.contains("extensions"),
+            "got {}",
+            rows[0].detail
+        );
+    }
+
+    #[test]
+    fn an_extension_that_cannot_be_read_is_named_in_the_section() {
+        let directory = scratch_dir("extensions-broken-section");
+        let extension = extensions::project_folder(&directory).join("broken");
+        fs::create_dir_all(&extension).expect("the folder is made");
+        fs::write(extension.join("extension.json"), "{ not json").expect("the file is written");
+
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+        app.sidebar.section = activity_bar::Activity::Extensions;
+
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1, "the empty list is one row");
+        assert!(
+            rows[0].detail.contains("读不出来"),
+            "the reason is in the row: {}",
+            rows[0].detail
+        );
     }
 }

@@ -34,7 +34,8 @@ use serde_json::{Value, json};
 use crate::framing::{FrameReader, serialize};
 use crate::handshake::Step;
 use crate::protocol::{
-    Breakpoint, BreakpointRequest, EvaluateResult, LaunchRequest, Scope, StackFrame, Variable,
+    Breakpoint, BreakpointRequest, CompletionItem, EvaluateResult, LaunchRequest, Scope, StackFrame,
+    Variable,
 };
 
 /// Something went wrong while talking to the adapter.
@@ -147,6 +148,8 @@ enum Pending {
     },
     /// The answer of `evaluate` is the worth of the expression.
     Evaluation(Sender<Result<EvaluateResult, DapError>>),
+    /// The answer of `completions` is the list of the names that are on offer.
+    Completions(Sender<Result<Vec<CompletionItem>, DapError>>),
 }
 
 /// What a message of the adapter says.
@@ -299,6 +302,7 @@ pub struct Client {
     scopes: Receiver<Result<(i64, Vec<Scope>), DapError>>,
     variables: Receiver<Result<(i64, Vec<Variable>), DapError>>,
     evaluations: Receiver<Result<EvaluateResult, DapError>>,
+    completions: Receiver<Result<Vec<CompletionItem>, DapError>>,
     /// Whether the adapter has said that it is ready.
     ready: Arc<AtomicBool>,
     /// Whether the adapter is still there.
@@ -319,6 +323,7 @@ struct Senders {
     scopes: Sender<Result<(i64, Vec<Scope>), DapError>>,
     variables: Sender<Result<(i64, Vec<Variable>), DapError>>,
     evaluations: Sender<Result<EvaluateResult, DapError>>,
+    completions: Sender<Result<Vec<CompletionItem>, DapError>>,
 }
 
 impl Client {
@@ -347,6 +352,7 @@ impl Client {
         let (scope_sender, scopes) = channel();
         let (variable_sender, variables) = channel();
         let (evaluation_sender, evaluations) = channel();
+        let (completion_sender, completions) = channel();
         let senders = Senders {
             hello: hello_sender,
             events: event_sender,
@@ -355,6 +361,7 @@ impl Client {
             scopes: scope_sender,
             variables: variable_sender,
             evaluations: evaluation_sender,
+            completions: completion_sender,
         };
         let pending: Arc<Mutex<HashMap<i64, Pending>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_seq = Arc::new(Mutex::new(1));
@@ -384,6 +391,7 @@ impl Client {
             scopes,
             variables,
             evaluations,
+            completions,
             ready,
             running,
             reader: Some(reader),
@@ -581,11 +589,34 @@ impl Client {
         )
     }
 
+    /// Asks the adapter what names it offers for the text of the console.
+    ///
+    /// The names that are in scope are the adapter's business: it is the one
+    /// that knows the language of the program. Two things have to be said
+    /// with the question:
+    ///
+    /// - `column` is where the caret is in the text, counted from one, as the
+    ///   editor said in the hello;
+    /// - `frame_id` is the frame the names are asked about. An adapter that
+    ///   has no frame for it says so, and the names of a frame that is not
+    ///   there are the names of nowhere.
+    pub fn completions(&self, text: &str, column: u32, frame_id: i64) -> Result<(), DapError> {
+        self.request(
+            "completions",
+            json!({
+                "text": text,
+                "line": 1,
+                "column": column,
+                "frameId": frame_id,
+            }),
+            Some(Pending::Completions(self.completions_sender())),
+        )
+    }
+
     /// Everything the adapter has said since the last time.
     pub fn drain_events(&self) -> Vec<DapEvent> {
         drain(&self.events)
     }
-
     /// The answers of the hello.
     ///
     /// The program starts once the adapter has answered the hello, so the
@@ -621,6 +652,11 @@ impl Client {
     /// The answers of the requests for the worth of an expression.
     pub fn drain_evaluations(&self) -> Vec<Result<EvaluateResult, DapError>> {
         drain(&self.evaluations)
+    }
+
+    /// The answers of the requests for the names that are on offer.
+    pub fn drain_completions(&self) -> Vec<Result<Vec<CompletionItem>, DapError>> {
+        drain(&self.completions)
     }
 
     /// Stops the adapter and waits for it.
@@ -717,6 +753,12 @@ impl Client {
     /// expression.
     fn evaluations_sender(&self) -> Sender<Result<EvaluateResult, DapError>> {
         self.senders.evaluations.clone()
+    }
+
+    /// A channel for the answers of the requests for the names that are on
+    /// offer.
+    fn completions_sender(&self) -> Sender<Result<Vec<CompletionItem>, DapError>> {
+        self.senders.completions.clone()
     }
 }
 
@@ -830,6 +872,12 @@ fn dispatch(
                     let _ = sender.send(match error {
                         Some(error) => Err(error),
                         None => read_one(&body),
+                    });
+                }
+                Pending::Completions(sender) => {
+                    let _ = sender.send(match error {
+                        Some(error) => Err(error),
+                        None => read_list(&body, "targets"),
                     });
                 }
             }
