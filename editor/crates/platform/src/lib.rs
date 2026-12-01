@@ -13,6 +13,7 @@ mod developer;
 mod devlog;
 mod diff_review;
 pub mod editor_view;
+pub mod extension_host;
 pub mod file_icons;
 pub mod find;
 mod folding;
@@ -298,6 +299,25 @@ pub struct NativeApplication {
     extension_store_path: Option<PathBuf>,
     /// What could not be read while looking for the extensions.
     extension_errors: Vec<String>,
+    /// The host of the extensions, when one was started.
+    ///
+    /// The host is a program of its own: the editor starts it, asks it to
+    /// load the extensions, and asks it to run their commands. It lives in
+    /// the component `extension_host`, which knows nothing about the window.
+    extension_host: Option<extension_host::HostSession>,
+    /// The program of the host, when one was named.
+    ///
+    /// It comes from the command line or from the environment. Without one
+    /// there is no host, and a command of an extension says so when it is
+    /// pressed.
+    extension_host_program: Option<extension_host::HostProgram>,
+    /// Why the host could not be started, when it could not.
+    extension_host_problem: Option<String>,
+    /// The commands the extensions add to the command table.
+    ///
+    /// The list is what the panel shows and what the command route reads:
+    /// a command that belongs to an extension is run by the host.
+    extension_commands: Vec<extension_host::ExtensionCommand>,
     /// The box that asks for the path of the folder to add to the workspace.
     ///
     /// The path is a text, so the box is the one that asks for a name.
@@ -460,6 +480,13 @@ pub struct NativeApplication {
     /// The keyboard is on one thing at a time: the terminal has it, the find
     /// bar has it, and when the person says so, the activity bar has it.
     activity_focus: bool,
+    /// Whether the panel of the agent is open.
+    ///
+    /// It starts **closed**: the panel is a third of the window, and a panel
+    /// that says "not configured" on every run is a third of the window the
+    /// text does not get. `Ctrl+Shift+M` opens it, and a turn of the agent
+    /// opens it on its own.
+    agent_panel_open: bool,
 }
 
 /// A change that conflicts with what the buffer holds.
@@ -816,6 +843,10 @@ impl NativeApplication {
             extension_store: extensions::Store::default(),
             extension_store_path: None,
             extension_errors: Vec::new(),
+            extension_host: None,
+            extension_host_program: extension_host::HostProgram::from_env(),
+            extension_host_problem: None,
+            extension_commands: Vec::new(),
             add_folder_box: None,
             remove_root_box: None,
             detector,
@@ -855,6 +886,7 @@ impl NativeApplication {
             session_path: None,
             last_title: None,
             activity_focus: false,
+            agent_panel_open: false,
         };
 
         // The path of the file that is on screen is worked out once here and
@@ -956,7 +988,49 @@ impl NativeApplication {
         self.debug_adapter = Some(adapter);
     }
 
+    /// Sets the host of the extensions to use.
+    ///
+    /// Without this, the host is taken from the environment. Setting it
+    /// explicitly lets a caller point the editor at a different host without
+    /// touching the process environment.
+    pub fn set_extension_host(&mut self, program: extension_host::HostProgram) {
+        self.extension_host_program = Some(program);
+    }
+
+    /// Starts the host of the extensions.
+    ///
+    /// The host is started when the window runs, because only then are the
+    /// extensions known: the host is told which ones are on and which of
+    /// them have a program. A host that cannot be started is **said out
+    /// loud** — a command of an extension that has nobody to run it must
+    /// not be a command that does nothing.
+    fn start_extension_host(&mut self) {
+        let Some(program) = self.extension_host_program.clone() else {
+            return;
+        };
+        match extension_host::HostSession::start(
+            &program.program,
+            &program.args,
+            &self.extensions,
+            env!("CARGO_PKG_VERSION"),
+        ) {
+            Ok(session) => {
+                self.extension_host = Some(session);
+                self.note(&format!("扩展宿主起来了：{}", program.program));
+            }
+            Err(error) => {
+                let said = format!("扩展宿主起不来：{error}");
+                self.extension_host_problem = Some(said.clone());
+                self.status = Some(said.clone());
+                self.note(&said);
+            }
+        }
+    }
+
     pub fn run(mut self) -> Result<()> {
+        // The host is started here: the extensions are known by now, and the
+        // host has to be told which ones are on.
+        self.start_extension_host();
         let event_loop = EventLoop::new().context("failed to create the native event loop")?;
         event_loop
             .run_app(&mut self)
@@ -1869,6 +1943,37 @@ impl NativeApplication {
         self.extensions = discovery.extensions;
         errors.extend(discovery.errors);
         self.extension_errors = errors;
+        self.refresh_extension_commands();
+    }
+
+    /// Puts the commands of the extensions into the command table.
+    ///
+    /// The panel of the commands reads that table, so a command of an
+    /// extension is in the panel as soon as it is in the table. The commands
+    /// that were there before are taken out first: an extension that was
+    /// switched off must not keep its commands.
+    ///
+    /// A command whose id is already taken is **refused out loud**: two
+    /// commands with one name are two commands, and only one of them can be
+    /// the one the code asks for.
+    fn refresh_extension_commands(&mut self) {
+        for command in self.extension_commands.drain(..) {
+            self.commands.unregister(&command.id);
+        }
+        let mut accepted = Vec::new();
+        let mut refusals = Vec::new();
+        for command in extension_host::commands_of(&self.extensions) {
+            let entry = commands::Command::new(&command.id, &command.title, &command.extension);
+            match self.commands.register(entry) {
+                Ok(()) => accepted.push(command),
+                Err(said) => refusals.push(said),
+            }
+        }
+        self.extension_commands = accepted;
+        if let Some(refusal) = refusals.first() {
+            self.status = Some(format!("扩展的命令没有进命令表：{refusal}"));
+            self.note(refusal);
+        }
     }
 
     /// Switches an extension on or off, and remembers it.
@@ -2580,6 +2685,14 @@ impl NativeApplication {
 
     /// Brings the tab under the point to the front.
     fn activate_tab_at(&mut self, point: Point, strip: &shell::TabStrip) {
+        // The close button is checked first: a click on it says "close this
+        // one", not "show me this one".
+        if let Some(id) = strip.hit_close(point)
+            && let Some(index) = self.tabs.index_of(id)
+        {
+            self.request_close(index);
+            return;
+        }
         if let Some(id) = strip.hit(point)
             && let Some(index) = self.tabs.index_of(id)
         {
@@ -5099,11 +5212,12 @@ impl NativeApplication {
     /// drawn in one place and clicked in another is a tab that cannot be
     /// clicked.
     fn window_layout(&self, size: Size) -> WindowLayout {
-        WindowLayout::of(
+        WindowLayout::with_agent(
             size,
             self.bottom_panel_height(),
             self.sidebar.is_open(),
             self.groups.shape(),
+            self.agent_panel_open,
         )
     }
 
@@ -5393,12 +5507,29 @@ impl NativeApplication {
         }
     }
 
+    /// Shows or hides the panel of the agent.
+    ///
+    /// The panel is a third of the window: it starts closed, and the person
+    /// opens it when there is something to say to the agent or to read from
+    /// it. A turn of the agent opens it on its own.
+    fn toggle_agent_panel(&mut self) {
+        self.agent_panel_open = !self.agent_panel_open;
+        self.status = Some(if self.agent_panel_open {
+            "Agent 面板打开了（Ctrl+M 把当前内容交给它）".to_owned()
+        } else {
+            "Agent 面板收起了".to_owned()
+        });
+    }
+
     /// Starts an agent turn with the editor's current text as the prompt.
     ///
     /// The text the user chose as context travels with the prompt as
     /// separate blocks, so the agent knows which is the request and which is
     /// the material.
     pub fn start_agent_turn(&mut self) {
+        // A turn of the agent is a thing to watch: the panel opens itself so
+        // that what the agent says is not said to a closed panel.
+        self.agent_panel_open = true;
         let prompt = self.panes[front_tab(&self.groups)].editor.text();
         if prompt.trim().is_empty() {
             self.agent_error =
@@ -7339,6 +7470,7 @@ impl NativeApplication {
             "debug.console" => self.open_console(),
             "debug.pick" => self.open_launch_picker(),
             "agent.startTurn" => self.start_agent_turn(),
+            "view.agentPanel" => self.toggle_agent_panel(),
             other => {
                 self.status = Some(format!("命令 {other} 还不知道怎么跑"));
                 return false;
@@ -9308,14 +9440,18 @@ fn build_scene(
         }
     }
 
-    push_agent_panel(
-        &mut scene,
-        size,
-        &layout,
-        chrome.agent,
-        chrome.agent_error,
-        chrome.conflicts.as_ref(),
-    );
+    // The panel of the agent is drawn only when it is open: a closed panel
+    // takes no room from the text.
+    if layout.agent_panel.size.width > 0.0 {
+        push_agent_panel(
+            &mut scene,
+            size,
+            &layout,
+            chrome.agent,
+            chrome.agent_error,
+            chrome.conflicts.as_ref(),
+        );
+    }
 
     // The find bar is drawn in the sans-serif face, so it gets a measurer of
     // its own.
@@ -9517,7 +9653,7 @@ fn push_tab_bar(
         let text = Rect::new(
             rect.origin.x + shell::TAB_PADDING,
             rect.origin.y + 7.0,
-            (rect.size.width - shell::TAB_PADDING * 2.0).max(1.0),
+            (rect.size.width - shell::TAB_PADDING * 2.0 - shell::CLOSE_ROOM).max(1.0),
             20.0,
         );
         scene.push_text(
@@ -9553,6 +9689,24 @@ fn push_tab_bar(
                 },
             );
         }
+        // The way to close the tab is on the tab: a tab without a visible
+        // close button is a tab a person closes by hunting for the key.
+        scene.push_text(
+            "×".to_owned(),
+            Rect::new(
+                item.close.origin.x,
+                item.close.origin.y - 2.0,
+                item.close.size.width,
+                18.0,
+            ),
+            TextStyle {
+                clip: viewport,
+                color: Color::rgb(0.55, 0.60, 0.70),
+                font_size: 14.0,
+                line_height: 18.0,
+                family: TextFamily::SansSerif,
+            },
+        );
     }
 }
 
@@ -10786,18 +10940,27 @@ mod tests {
         fs::write(&file, text).unwrap();
         let mut app = NativeApplication::new(Some(file)).expect("the application starts");
         let layout = WindowLayout::of(Size::new(1280.0, 800.0), 0.0, true, &Shape::leaf());
+        let column = layout.column(0).expect("there is a column");
 
-        // The middle of the map is the middle of the file. The map of a
-        // short file does not fill the whole strip, so the middle of the map
-        // is not the middle of the strip.
+        // The map is off until it is a map of the text (layout::MINIMAP_SHOWN):
+        // a strip of marks said nothing about the file. When the map comes
+        // back, the check of "clicking the middle jumps to the middle" has to
+        // come back with it.
+        let Some(minimap) = column.minimap else {
+            assert!(
+                column.minimap.is_none(),
+                "the map is off: there is nothing to click"
+            );
+            return;
+        };
         let pane = &mut app.panes[0];
         let geometry = pane
             .view
             .minimap(pane.editor.buffer())
-            .geometry(layout.column(0).expect("there is a column").minimap.expect("a wide column has a map"));
+            .geometry(minimap);
         let point = Point {
-            x: layout.column(0).expect("there is a column").minimap.expect("a wide column has a map").origin.x + 10.0,
-            y: layout.column(0).expect("there is a column").minimap.expect("a wide column has a map").origin.y + geometry.height / 2.0,
+            x: minimap.origin.x + 10.0,
+            y: minimap.origin.y + geometry.height / 2.0,
         };
         app.press_minimap(point, 0, &layout);
         let first = app.panes[0].view.view.first_line;
@@ -15512,5 +15675,61 @@ mod tests {
             "the reason is in the row: {}",
             rows[0].detail
         );
+    }
+
+    #[test]
+    fn the_agent_panel_is_closed_until_it_is_opened() {
+        let app = NativeApplication::new(None).expect("the application starts");
+        let layout = app.window_layout(Size::new(1280.0, 800.0));
+        assert_eq!(
+            layout.agent_panel.size.width, 0.0,
+            "a panel that says 'not configured' is not worth a third of the window"
+        );
+    }
+
+    #[test]
+    fn the_agent_panel_is_opened_and_closed_with_its_key() {
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+
+        assert!(app.run_the_command_of_the_key(&character("m")));
+        let layout = app.window_layout(Size::new(1280.0, 800.0));
+        assert!(layout.agent_panel.size.width > 0.0, "the panel is open");
+
+        assert!(app.run_the_command_of_the_key(&character("m")));
+        let layout = app.window_layout(Size::new(1280.0, 800.0));
+        assert_eq!(layout.agent_panel.size.width, 0.0, "the panel is closed again");
+    }
+
+    #[test]
+    fn clicking_the_close_button_of_a_tab_closes_it() {
+        let directory = scratch_dir("tab-close");
+        let first = directory.join("first.txt");
+        let second = directory.join("second.txt");
+        fs::write(&first, "one\n").expect("the file is written");
+        fs::write(&second, "two\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&first);
+        app.open_file(&second);
+        let before = app.tabs.len();
+        assert_eq!(before, 3, "the scratch tab and the two files");
+
+        let items: Vec<(Tab, bool)> = app
+            .tabs
+            .tabs()
+            .iter()
+            .map(|tab| (tab.clone(), tab.dirty))
+            .collect();
+        let mut measurer = codeweaver_ui::MonospaceMeasurer::new(8.0);
+        let strip = shell::TabStrip::layout(&items, 0, Rect::new(0.0, 0.0, 900.0, 34.0), &mut measurer);
+
+        // A click in the middle of the close button of the first tab.
+        let close = strip.items[0].close;
+        let point = Point {
+            x: close.origin.x + close.size.width / 2.0,
+            y: close.origin.y + close.size.height / 2.0,
+        };
+        app.activate_tab_at(point, &strip);
+        assert_eq!(app.tabs.len(), before - 1, "the tab was closed");
     }
 }

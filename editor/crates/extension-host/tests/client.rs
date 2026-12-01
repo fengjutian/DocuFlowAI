@@ -6,7 +6,8 @@
 use std::time::{Duration, Instant};
 
 use codeweaver_extension_host::protocol::{
-    self, EXECUTE_COMMAND, INITIALIZE, Message, Response, execute_params, initialize_params,
+    self, ACTIVATE, EXECUTE_COMMAND, INITIALIZE, Message, Response, activate_params,
+    execute_params, initialize_params,
 };
 use codeweaver_extension_host::Client;
 use serde_json::json;
@@ -55,6 +56,22 @@ fn a_command_of_an_extension_is_run_by_the_host() {
         .expect("the request is written");
     let answer = wait_for_answer(&mut client, id);
     assert_eq!(answer.result, Some(json!({ "ran": "one.go" })));
+    client.shutdown();
+}
+
+#[test]
+fn an_extension_is_loaded_by_the_host() {
+    let mut client = Client::start(HOST, &[]).expect("the fake host starts");
+    let id = client
+        .request(ACTIVATE, activate_params("one", "C:/ext/one", "./main.js"))
+        .expect("the request is written");
+    let answer = wait_for_answer(&mut client, id);
+    assert!(answer.error.is_none(), "got {answer:?}");
+    assert_eq!(answer.result, Some(json!({
+        "ok": true,
+        "extension": "one",
+        "commands": [],
+    })));
     client.shutdown();
 }
 

@@ -18,6 +18,10 @@ use codeweaver_workbench::{Tab, TabId};
 pub const TAB_PADDING: f32 = 12.0;
 /// The space a tab needs for the dot that says it has unsaved changes.
 pub const DIRTY_SPACE: f32 = 12.0;
+/// The room the close button of a tab takes.
+pub const CLOSE_ROOM: f32 = 20.0;
+/// The size of the close button itself.
+pub const CLOSE_SIZE: f32 = 14.0;
 
 /// One tab of the strip, and where it is drawn.
 #[derive(Clone, Debug)]
@@ -30,6 +34,12 @@ pub struct TabItem {
     pub active: bool,
     /// Where the tab is drawn.
     pub rect: Rect,
+    /// Where the close button of the tab is.
+    ///
+    /// The button is on the right of the tab, the way VS Code puts it: a tab
+    /// without a visible way to close it is a tab a person closes by hunting
+    /// for the key.
+    pub close: Rect,
 }
 
 /// The tabs of the window, and where they are.
@@ -59,6 +69,7 @@ impl TabStrip {
         let mut x = strip.origin.x;
         for (index, (tab, dirty)) in tabs.iter().enumerate() {
             let width = TAB_PADDING * 2.0
+                + CLOSE_ROOM
                 + measurer.measure(&tab.title, 13.0).width
                 + if *dirty { DIRTY_SPACE } else { 0.0 };
             if x + width > strip.origin.x + strip.size.width {
@@ -70,6 +81,12 @@ impl TabStrip {
                 dirty: *dirty,
                 active: index == active,
                 rect: Rect::new(x, strip.origin.y, width, strip.size.height),
+                close: Rect::new(
+                    x + width - CLOSE_ROOM + (CLOSE_ROOM - CLOSE_SIZE) / 2.0,
+                    strip.origin.y + (strip.size.height - CLOSE_SIZE) / 2.0,
+                    CLOSE_SIZE,
+                    CLOSE_SIZE,
+                ),
             });
             x += width;
         }
@@ -81,6 +98,17 @@ impl TabStrip {
         self.items
             .iter()
             .find(|item| item.rect.contains(point))
+            .map(|item| item.id)
+    }
+
+    /// The tab whose close button was clicked, if one was.
+    ///
+    /// The button is checked before the tab itself: a click on the button is
+    /// not a click that says "show me this file".
+    pub fn hit_close(&self, point: Point) -> Option<TabId> {
+        self.items
+            .iter()
+            .find(|item| item.close.contains(point))
             .map(|item| item.id)
     }
 }

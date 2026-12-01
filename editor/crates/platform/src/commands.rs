@@ -265,6 +265,20 @@ impl CommandRegistry {
         Ok(())
     }
 
+    /// Takes a command out.
+    ///
+    /// A command that is not there is not a mistake: the caller asked for a
+    /// command to be gone, and it is gone. The command table is read by the
+    /// panel, so a command that is taken out is a command the person cannot
+    /// find any more — which is what switching an extension off has to do.
+    pub fn unregister(&mut self, id: &str) -> bool {
+        let Some(place) = self.commands.iter().position(|command| command.id == id) else {
+            return false;
+        };
+        self.commands.remove(place);
+        true
+    }
+
     /// All the commands, in the order of their ids.
     pub fn all(&self) -> &[Command] {
         &self.commands
@@ -388,6 +402,7 @@ pub fn default_registry() -> CommandRegistry {
         command("debug.console", "调试控制台", "调试", "ctrl+alt+c", When::Always),
         command("debug.pick", "挑一个调试配置", "调试", "ctrl+alt+l", When::Always),
         command("agent.startTurn", "把当前内容交给 Agent", "Agent", "ctrl+m", When::Always),
+        command("view.agentPanel", "显示或收起 Agent 面板", "视图", "ctrl+shift+m", When::Always),
     ];
     for command in commands {
         registry

@@ -25,6 +25,8 @@ use serde_json::{Value, json};
 pub const JSON_RPC: &str = "2.0";
 /// The method the editor calls first.
 pub const INITIALIZE: &str = "initialize";
+/// The method that asks the host to load an extension.
+pub const ACTIVATE: &str = "activate";
 /// The method that runs a command of an extension.
 pub const EXECUTE_COMMAND: &str = "executeCommand";
 /// The method that asks the host to stop.
@@ -115,21 +117,62 @@ pub fn notification(method: &str, params: Value) -> Notification {
     }
 }
 
-/// What the editor tells the host when it starts it.
+/// What the editor tells the host about one extension.
 ///
 /// Each extension names its id, the folder it lives in, and the program it
 /// runs — the host loads `main` from `folder`. An extension without a program
 /// is not sent: there is nothing for the host to load.
-pub fn initialize_params(editor_version: &str, extensions: &[(String, String, String)]) -> Value {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionSpec {
+    /// The id of the extension: `publisher.name`.
+    pub id: String,
+    /// The folder it lives in.
+    pub folder: String,
+    /// The program it runs, relative to the folder.
+    pub main: String,
+    /// What makes the editor start it.
+    pub activation: Vec<String>,
+}
+
+impl ExtensionSpec {
+    /// An extension that is loaded when one of its commands is run.
+    pub fn new(id: &str, folder: &str, main: &str) -> Self {
+        ExtensionSpec {
+            id: id.to_owned(),
+            folder: folder.to_owned(),
+            main: main.to_owned(),
+            activation: Vec::new(),
+        }
+    }
+}
+
+/// What the editor tells the host when it starts it.
+///
+/// The extensions that are named are the ones that are switched on **and**
+/// have a program: an extension without a program is not sent, because there
+/// is nothing for the host to load.
+pub fn initialize_params(editor_version: &str, extensions: &[ExtensionSpec]) -> Value {
     let extensions: Vec<Value> = extensions
         .iter()
-        .map(|(id, folder, main)| json!({ "id": id, "folder": folder, "main": main }))
+        .map(|extension| {
+            json!({
+                "id": extension.id,
+                "folder": extension.folder,
+                "main": extension.main,
+                "activationEvents": extension.activation,
+            })
+        })
         .collect();
     json!({
         "editor": "codeweaver",
         "editorVersion": editor_version,
         "extensions": extensions,
     })
+}
+
+/// What the editor tells the host to load.
+pub fn activate_params(id: &str, folder: &str, main: &str) -> Value {
+    json!({ "id": id, "folder": folder, "main": main })
 }
 
 /// What the editor tells the host to run.
@@ -270,16 +313,35 @@ mod tests {
     fn the_initialization_names_the_extensions_and_their_programs() {
         let params = initialize_params(
             "0.9.0",
-            &[(
-                "codeweaver.one".to_owned(),
-                "C:/ext/one".to_owned(),
-                "./main.js".to_owned(),
+            &[ExtensionSpec::new(
+                "codeweaver.one",
+                "C:/ext/one",
+                "./main.js",
             )],
         );
         assert_eq!(params["editor"], "codeweaver");
         assert_eq!(params["editorVersion"], "0.9.0");
         assert_eq!(params["extensions"][0]["id"], "codeweaver.one");
         assert_eq!(params["extensions"][0]["main"], "./main.js");
+    }
+
+    #[test]
+    fn the_initialization_names_when_each_extension_wants_to_awake() {
+        let mut extension = ExtensionSpec::new("one", "C:/ext/one", "./main.js");
+        extension.activation = vec!["onCommand:one.go".to_owned()];
+        let params = initialize_params("0.9.0", &[extension]);
+        assert_eq!(
+            params["extensions"][0]["activationEvents"][0],
+            "onCommand:one.go"
+        );
+    }
+
+    #[test]
+    fn the_loading_of_an_extension_names_its_folder_and_program() {
+        let params = activate_params("one", "C:/ext/one", "./main.js");
+        assert_eq!(params["id"], "one");
+        assert_eq!(params["folder"], "C:/ext/one");
+        assert_eq!(params["main"], "./main.js");
     }
 
     #[test]

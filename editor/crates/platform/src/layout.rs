@@ -37,6 +37,13 @@ pub const TAB_BAR_HEIGHT: f32 = 34.0;
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
 /// The width of the strip the line numbers are drawn in.
 pub const GUTTER_WIDTH: f32 = 56.0;
+/// Whether the map of the document is shown.
+///
+/// The map is **off** until it is a map of the text: the marks that were
+/// drawn in its place said nothing about the file, and a strip that says
+/// nothing is a strip that takes room from the text. The code that draws the
+/// map is still here, behind this switch.
+const MINIMAP_SHOWN: bool = false;
 
 /// The space between the side bar and the text of the document.
 const GAP: f32 = 16.0;
@@ -93,7 +100,7 @@ impl ColumnLayout {
         let top = y + TAB_BAR_HEIGHT + breadcrumbs::HEIGHT;
         let text_height = (height - TAB_BAR_HEIGHT - breadcrumbs::HEIGHT).max(1.0);
         let gutter = Rect::new(x + GAP, top, GUTTER_WIDTH, text_height);
-        let (body, minimap) = if width >= MINIMAP_MIN_WIDTH {
+        let (body, minimap) = if MINIMAP_SHOWN && width >= MINIMAP_MIN_WIDTH {
             let minimap = Rect::new(
                 x + width - minimap::WIDTH,
                 top,
@@ -164,6 +171,22 @@ impl WindowLayout {
     /// a line between them; a window that is split downwards has one column
     /// under the other.
     pub fn of(size: Size, bottom: f32, sidebar_open: bool, shape: &Shape) -> Self {
+        Self::with_agent(size, bottom, sidebar_open, shape, true)
+    }
+
+    /// The layout of a window whose agent panel may be open or closed.
+    ///
+    /// The panel of the agent is **wide**: a third of the window is a lot to
+    /// give to a panel that says "not configured" at the start of every run.
+    /// A window whose agent panel is closed gives that third to the text, and
+    /// the panel is opened only when the person opens it.
+    pub fn with_agent(
+        size: Size,
+        bottom: f32,
+        sidebar_open: bool,
+        shape: &Shape,
+        agent_open: bool,
+    ) -> Self {
         let status_bar = Rect::new(
             0.0,
             (size.height - STATUS_BAR_HEIGHT).max(0.0),
@@ -173,7 +196,11 @@ impl WindowLayout {
         // The agent panel stops at the status bar: the status bar is the
         // bottom of the window, not the bottom of the text.
         let above = (size.height - STATUS_BAR_HEIGHT).max(1.0);
-        let agent_width = (size.width * AGENT_SHARE).clamp(AGENT_MIN, AGENT_MAX);
+        let agent_width = if agent_open {
+            (size.width * AGENT_SHARE).clamp(AGENT_MIN, AGENT_MAX)
+        } else {
+            0.0
+        };
         let agent_panel = Rect::new(
             (size.width - agent_width).max(0.0),
             0.0,
@@ -349,6 +376,23 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_of_the_agent_can_be_closed_and_gives_its_room_to_the_text() {
+        let open = WindowLayout::with_agent(size(), 0.0, true, &one(), true);
+        let closed = WindowLayout::with_agent(size(), 0.0, true, &one(), false);
+
+        assert!(open.agent_panel.size.width > 0.0, "the open panel has width");
+        assert_eq!(closed.agent_panel.size.width, 0.0, "the closed panel takes no room");
+        let open_body = open.column(0).expect("there is a column").body;
+        let closed_body = closed.column(0).expect("there is a column").body;
+        assert!(
+            closed_body.size.width > open_body.size.width,
+            "the text gets the room of the panel: {} is not wider than {}",
+            closed_body.size.width,
+            open_body.size.width
+        );
+    }
+
+    #[test]
     fn the_status_bar_is_at_the_bottom_of_the_window() {
         let layout = WindowLayout::of(size(), 0.0, true, &one());
         assert_eq!(layout.status_bar.max_y(), 800.0);
@@ -391,13 +435,13 @@ mod tests {
     }
 
     #[test]
-    fn the_map_of_the_document_is_on_the_right_of_the_text() {
+    fn the_map_of_the_document_is_off_until_it_is_a_map_of_the_text() {
         let layout = WindowLayout::of(size(), 0.0, true, &one());
         let column = layout.column(0).expect("there is a column");
-        let minimap = column.minimap.expect("a wide column has a map");
-        assert_eq!(minimap.size.width, minimap::WIDTH);
-        assert!(column.body.max_x() <= minimap.origin.x);
-        assert!(minimap.max_x() <= layout.agent_panel.origin.x);
+        assert!(
+            column.minimap.is_none(),
+            "the strip of marks said nothing about the file and took room from the text"
+        );
     }
 
     #[test]

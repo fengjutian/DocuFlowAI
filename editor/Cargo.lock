@@ -340,6 +340,7 @@ dependencies = [
  "codeweaver-dap",
  "codeweaver-diff",
  "codeweaver-editor-core",
+ "codeweaver-extension-host",
  "codeweaver-extensions",
  "codeweaver-lsp",
  "codeweaver-render",

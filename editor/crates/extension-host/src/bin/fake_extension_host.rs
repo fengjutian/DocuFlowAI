@@ -58,6 +58,21 @@ fn main() {
                 "id": id,
                 "result": { "ok": true, "name": "fake" },
             }),
+            "activate" => {
+                // The fake host has no extension to load: it says that it is
+                // awake, and that the extension brought no commands of its
+                // own. The editor's own side is what is being checked.
+                let extension = message
+                    .get("params")
+                    .and_then(|params| params.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "ok": true, "extension": extension, "commands": [] },
+                })
+            }
             "executeCommand" => {
                 let command = message
                     .get("params")
