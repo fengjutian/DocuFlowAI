@@ -4485,9 +4485,10 @@ impl NativeApplication {
     fn columns_of_the_window(&self) -> Vec<ColumnData> {
         let mut columns = Vec::new();
         for index in 0..self.groups.len() {
-            let Some(tab) = self.groups.front_of(index) else {
-                continue;
-            };
+            // Every column of the window is in this list, even one that shows
+            // nothing: the columns are numbered the way the layout numbers
+            // them, and the two have to line up.
+            let tab = self.groups.front_of(index);
             let tabs: Vec<(Tab, bool)> = self
                 .groups
                 .tabs_of(index)
@@ -4497,17 +4498,19 @@ impl NativeApplication {
                     Some((tab.clone(), tab.dirty))
                 })
                 .collect();
-            let active = self
-                .groups
-                .tabs_of(index)
-                .iter()
-                .position(|place| *place == tab)
+            let active = tab
+                .and_then(|tab| {
+                    self.groups
+                        .tabs_of(index)
+                        .iter()
+                        .position(|place| *place == tab)
+                })
                 .unwrap_or(0);
             // The breakpoints in the margin are the ones of the file that
             // this column shows: a column shows another file, and the
             // breakpoints of that file belong in it.
-            let breakpoints = self
-                .uri_of_a_pane(tab)
+            let breakpoints = tab
+                .and_then(|tab| self.uri_of_a_pane(tab))
                 .map(|uri| self.breakpoint_marks_of(&uri))
                 .unwrap_or_default();
             columns.push(ColumnData {
@@ -8332,7 +8335,10 @@ fn build_scene(
             let Some(place) = layout.columns.get(index) else {
                 continue;
             };
-            let Some(pane) = panes.get(column.tab) else {
+            let Some(tab) = column.tab else {
+                continue;
+            };
+            let Some(pane) = panes.get(tab) else {
                 continue;
             };
             push_the_chrome_of_a_column(
