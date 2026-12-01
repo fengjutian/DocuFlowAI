@@ -146,7 +146,14 @@ mod tests {
     fn breakpoints() -> Vec<(String, Vec<BreakpointRequest>)> {
         vec![(
             "C:\\work\\main.py".to_owned(),
-            vec![(4, None), (7, Some("count > 3".to_owned()))],
+            vec![
+                BreakpointRequest::every_time(4),
+                BreakpointRequest {
+                    line: 7,
+                    condition: Some("count > 3".to_owned()),
+                    hit_condition: None,
+                },
+            ],
         )]
     }
 
@@ -285,8 +292,8 @@ mod tests {
             } => {
                 assert_eq!(path, "C:\\work\\main.py");
                 assert_eq!(breakpoints.len(), 2);
-                assert_eq!(breakpoints[0], (4, None));
-                assert_eq!(breakpoints[1].1.as_deref(), Some("count > 3"));
+                assert_eq!(breakpoints[0], BreakpointRequest::every_time(4));
+                assert_eq!(breakpoints[1].condition.as_deref(), Some("count > 3"));
             }
             other => panic!("the first step is not the breakpoints: {other:?}"),
         }

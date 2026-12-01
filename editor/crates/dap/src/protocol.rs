@@ -380,10 +380,26 @@ mod tests {
             line: 9,
             source: None,
             condition: Some("count > 3".to_owned()),
+            hit_condition: None,
         };
         let json = serde_json::to_value(&breakpoint).expect("the breakpoint is written");
         assert_eq!(json["line"], 9);
         assert_eq!(json["condition"], "count > 3");
+    }
+
+    #[test]
+    fn a_breakpoint_with_a_hit_condition_says_it() {
+        let breakpoint = SourceBreakpoint {
+            line: 9,
+            source: None,
+            condition: None,
+            hit_condition: Some("3".to_owned()),
+        };
+        let json = serde_json::to_value(&breakpoint).expect("the breakpoint is written");
+        assert_eq!(
+            json["hitCondition"], "3",
+            "the adapter reads the hit condition under its own name: {json}"
+        );
     }
 
     #[test]
@@ -392,6 +408,7 @@ mod tests {
             line: 9,
             source: None,
             condition: None,
+            hit_condition: None,
         };
         let json = serde_json::to_value(&breakpoint).expect("the breakpoint is written");
         assert!(
@@ -399,6 +416,27 @@ mod tests {
             "the adapter does not have to read a condition that is not there: {}",
             json
         );
+        assert!(
+            json.get("hitCondition").is_none(),
+            "the adapter does not have to read a hit condition that is not there: {}",
+            json
+        );
+    }
+
+    #[test]
+    fn a_breakpoint_that_was_hit_says_how_many_times() {
+        let breakpoint: Breakpoint =
+            serde_json::from_str(r#"{"id":3,"verified":true,"line":9,"hitCount":7}"#)
+                .expect("the breakpoint is read");
+        assert_eq!(breakpoint.hit_count, Some(7));
+    }
+
+    #[test]
+    fn a_breakpoint_that_was_not_hit_does_not_say_a_count() {
+        let breakpoint: Breakpoint =
+            serde_json::from_str(r#"{"id":3,"verified":true,"line":9}"#)
+                .expect("the breakpoint is read");
+        assert_eq!(breakpoint.hit_count, None);
     }
 
     #[test]

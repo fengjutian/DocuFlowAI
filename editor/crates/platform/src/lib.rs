@@ -5165,13 +5165,22 @@ impl NativeApplication {
                 )];
                 if let Some(uri) = self.uri_of_the_open_file() {
                     for line in self.breakpoints.lines_of(&uri) {
+                        // What is said about the breakpoint: the condition it
+                        // has, how many times the program has stopped at it,
+                        // and which time it stops there.
+                        let mut detail = Vec::new();
+                        if self.breakpoints.condition_of(&uri, line).is_some() {
+                            detail.push("有条件".to_owned());
+                        }
+                        if let Some(hit_condition) = self.breakpoints.hit_condition_of(&uri, line) {
+                            detail.push(format!("第 {hit_condition} 次才停"));
+                        }
+                        if let Some(count) = self.breakpoints.hit_count_of(&uri, line) {
+                            detail.push(format!("命中 {count} 次"));
+                        }
                         rows.push(sidebar::Row {
                             title: format!("第 {line} 行"),
-                            detail: if self.breakpoints.condition_of(&uri, line).is_some() {
-                                "有条件".to_owned()
-                            } else {
-                                String::new()
-                            },
+                            detail: detail.join(" · "),
                             depth: 0,
                             directory: false,
                             expanded: false,
@@ -6668,9 +6677,7 @@ impl NativeApplication {
             .map(|((path, line), count)| (path.clone(), *line, *count))
             .collect();
         for (path, line, count) in counts {
-            let Some(uri) = codeweaver_lsp::protocol::file_uri(std::path::Path::new(&path)) else {
-                continue;
-            };
+            let uri = codeweaver_lsp::protocol::file_uri(std::path::Path::new(&path));
             self.breakpoints.set_hit_count(&uri, line, count);
         }
         changed

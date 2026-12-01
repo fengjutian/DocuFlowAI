@@ -902,6 +902,47 @@ mod tests {
                 reason: "breakpoint".to_owned(),
                 thread_id: 3,
                 all_threads_stopped: true,
+                hit_breakpoint_ids: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_breakpoints_the_program_stopped_at_are_read() {
+        // This is what the adapter says when the program stops at a
+        // breakpoint: the numbers of the breakpoints it stopped at.
+        let message = parse(
+            r#"{"seq":4,"type":"event","event":"stopped","body":{"reason":"breakpoint","threadId":3,"allThreadsStopped":true,"hitBreakpointIds":[0,2]}}"#,
+        )
+        .expect("the message is read");
+        assert_eq!(
+            message,
+            Message::Event(DapEvent::Stopped {
+                reason: "breakpoint".to_owned(),
+                thread_id: 3,
+                all_threads_stopped: true,
+                hit_breakpoint_ids: vec![0, 2],
+            })
+        );
+    }
+
+    #[test]
+    fn the_event_of_a_breakpoint_is_read() {
+        // The breakpoint is inside the body of the event: reading the
+        // fields at the top of the body finds nothing, and the adapter
+        // then says nothing that the person hears.
+        let message = parse(
+            r#"{"seq":5,"type":"event","event":"breakpoint","body":{"reason":"changed","breakpoint":{"id":1,"verified":true,"line":9,"message":"条件不认","hitCount":3}}}"#,
+        )
+        .expect("the message is read");
+        assert_eq!(
+            message,
+            Message::Event(DapEvent::Breakpoint {
+                reason: "changed".to_owned(),
+                verified: true,
+                line: Some(9),
+                message: Some("条件不认".to_owned()),
+                hit_count: Some(3),
             })
         );
     }

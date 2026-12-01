@@ -58,6 +58,12 @@ struct Adapter {
     /// The adapter does not work the condition out: it only says what it was
     /// told, so that the editor can be checked against the protocol.
     conditions: BTreeMap<u32, String>,
+    /// How many times every breakpoint has to be reached before the program
+    /// stops there, by the line it is on.
+    ///
+    /// Like the condition, it is only said back: the adapter of the tests
+    /// does not count anything.
+    hit_conditions: BTreeMap<u32, String>,
     /// Whether the program was asked to start.
     launched: bool,
     /// Whether everything was set up.
@@ -95,16 +101,24 @@ impl Adapter {
                 self.path = source_path(message);
                 self.lines = breakpoint_lines(message);
                 self.conditions = breakpoint_conditions(message);
+                self.hit_conditions = breakpoint_hit_conditions(message);
                 let breakpoints: Vec<Value> = self
                     .lines
                     .iter()
                     .enumerate()
                     .map(|(index, line)| {
                         let mut breakpoint = json!({ "id": index + 1, "verified": true, "line": line });
-                        // The condition is said back, so that the editor can
-                        // be checked against the protocol.
+                        // What the breakpoint was told is said back, so that
+                        // the editor can be checked against the protocol.
+                        let mut said = Vec::new();
                         if let Some(condition) = self.conditions.get(line) {
-                            breakpoint["message"] = json!(format!("条件：{condition}"));
+                            said.push(format!("条件：{condition}"));
+                        }
+                        if let Some(hit_condition) = self.hit_conditions.get(line) {
+                            said.push(format!("第 {hit_condition} 次才停"));
+                        }
+                        if !said.is_empty() {
+                            breakpoint["message"] = json!(said.join("，"));
                         }
                         breakpoint
                     })
@@ -371,6 +385,16 @@ fn breakpoint_lines(message: &Value) -> Vec<u32> {
 
 /// The condition of every breakpoint of a request, by the line it is on.
 fn breakpoint_conditions(message: &Value) -> BTreeMap<u32, String> {
+    breakpoint_text_of(message, "condition")
+}
+
+/// The hit condition of every breakpoint of a request, by the line it is on.
+fn breakpoint_hit_conditions(message: &Value) -> BTreeMap<u32, String> {
+    breakpoint_text_of(message, "hitCondition")
+}
+
+/// One text of every breakpoint of a request, by the line it is on.
+fn breakpoint_text_of(message: &Value, name: &str) -> BTreeMap<u32, String> {
     let Some(arguments) = message.get("arguments") else {
         return BTreeMap::new();
     };
@@ -382,11 +406,8 @@ fn breakpoint_conditions(message: &Value) -> BTreeMap<u32, String> {
                 .iter()
                 .filter_map(|breakpoint| {
                     let line = breakpoint.get("line").and_then(Value::as_u64)? as u32;
-                    let condition = breakpoint
-                        .get("condition")
-                        .and_then(Value::as_str)?
-                        .to_owned();
-                    Some((line, condition))
+                    let text = breakpoint.get(name).and_then(Value::as_str)?.to_owned();
+                    Some((line, text))
                 })
                 .collect()
         })

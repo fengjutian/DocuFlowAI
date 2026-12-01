@@ -88,7 +88,10 @@ fn session_in_the_order_of_the_handshake() -> Client {
     let client = Client::start(&config).expect("the adapter starts");
     let mut handshake = Handshake::new();
     let launch = LaunchRequest::new("main");
-    let breakpoints = vec![("/tmp/main.rs".to_owned(), vec![(7, None)])];
+    let breakpoints = vec![(
+        "/tmp/main.rs".to_owned(),
+        vec![BreakpointRequest::every_time(7)],
+    )];
 
     client
         .send_step(&handshake.first())
@@ -128,6 +131,7 @@ fn the_session_runs_in_the_order_of_the_handshake() {
             reason: "breakpoint".to_owned(),
             thread_id: 1,
             all_threads_stopped: true,
+            hit_breakpoint_ids: Vec::new(),
         }),
         "the program stops at the breakpoint: {events:?}"
     );
@@ -182,7 +186,14 @@ fn the_condition_of_a_breakpoint_reaches_the_adapter() {
     client
         .set_breakpoints_with_conditions(
             "/tmp/main.rs",
-            &[(7, Some("count > 3".to_owned())), (9, None)],
+            &[
+                BreakpointRequest {
+                    line: 7,
+                    condition: Some("count > 3".to_owned()),
+                    hit_condition: None,
+                },
+                BreakpointRequest::every_time(9),
+            ],
         )
         .expect("the breakpoints go through");
 
@@ -205,6 +216,36 @@ fn the_condition_of_a_breakpoint_reaches_the_adapter() {
         breakpoints[1].message.is_none(),
         "a breakpoint without a condition has none: {:?}",
         breakpoints[1].message
+    );
+}
+
+#[test]
+fn the_hit_condition_of_a_breakpoint_reaches_the_adapter() {
+    let client = client();
+    client
+        .set_breakpoints_with_conditions(
+            "/tmp/main.rs",
+            &[BreakpointRequest {
+                line: 7,
+                condition: None,
+                hit_condition: Some("3".to_owned()),
+            }],
+        )
+        .expect("the breakpoints go through");
+
+    let answer = wait_for(|| {
+        let mut answers = client.drain_breakpoints();
+        (!answers.is_empty()).then(|| answers.remove(0))
+    });
+    let breakpoints = answer.expect("the adapter answered");
+    assert_eq!(breakpoints.len(), 1);
+    assert!(
+        breakpoints[0]
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("第 3 次才停")),
+        "the adapter was told the hit condition: {:?}",
+        breakpoints[0].message
     );
 }
 
