@@ -8211,7 +8211,10 @@ fn push_the_text_of_a_column(
 /// What one column of the window shows, without the text itself.
 struct ColumnData {
     /// The tab in front of the column, by its place in the tab bar.
-    tab: usize,
+    ///
+    /// It is `None` in a column that shows nothing: the column is still
+    /// there, it just has no file in it.
+    tab: Option<usize>,
     /// The tabs of the column, with the flag that says which of them have
     /// changes that are not on disk yet.
     tabs: Vec<(Tab, bool)>,

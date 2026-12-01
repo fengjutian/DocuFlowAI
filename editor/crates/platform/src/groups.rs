@@ -11,7 +11,10 @@
 //!
 //! The places of the columns in the window are not here: that is the job of
 //! `layout.rs`, and the two are kept apart so that both can be tested without
-//! a window.
+//! a window. What *is* here is the **shape** — which column is beside which,
+//! and which one is under which (see [`crate::panes::Shape`]).
+
+use crate::panes::{Axis, Shape};
 
 /// One column of the window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,21 +107,49 @@ impl Group {
 }
 
 /// The columns of the window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Groups {
-    /// The columns, from left to right.
-    columns: Vec<Group>,
+    /// The shape of the window: which column is beside which.
+    ///
+    /// Its leaves are the columns, in the order a person reads them: from
+    /// left to right, and from top to bottom inside one column.
+    shape: Shape,
+    /// The columns themselves, in the order of the leaves of the shape.
+    leaves: Vec<Group>,
     /// Which column is the active one.
     active: usize,
 }
 
+impl Default for Groups {
+    fn default() -> Self {
+        Groups::new()
+    }
+}
+
 impl Groups {
-    /// A window with no column at all.
+    /// A window with one column and nothing in it.
+    ///
+    /// A window always has a column: it shows something, even if that is
+    /// nothing yet.
     pub fn new() -> Self {
         Groups {
-            columns: Vec::new(),
+            shape: Shape::leaf(),
+            leaves: vec![Group::default()],
             active: 0,
         }
+    }
+
+    /// The shape of the window.
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// Whether the window is divided downwards anywhere.
+    ///
+    /// A window that is only divided to the right is a row of columns; one
+    /// that is divided downwards has a part under another part.
+    pub fn has_stacked(&self) -> bool {
+        self.shape.has_stacked()
     }
 
     /// The columns of a window that is put back the way it was.
@@ -134,12 +165,26 @@ impl Groups {
     /// The front of a column and the active column stay inside what is there:
     /// a file that is gone must not leave the window pointing at a column that
     /// is not.
+    ///
+    /// The columns are put side by side: a window that is put back this way
+    /// has no shape of its own (see [`Groups::from_shape`]).
     pub fn from_columns(columns: &[(Vec<usize>, usize)], active: usize) -> Self {
-        let mut groups = Groups::new();
+        Groups::from_shape(Shape::of_leaves(columns.len()), columns, active)
+    }
+
+    /// The columns of a window that is put back with the shape it had.
+    ///
+    /// The shape says which column is beside which; the columns say which
+    /// tabs each of them shows. A shape that does not fit the columns — it
+    /// has more columns than there are, or fewer — is **not used**: the
+    /// window is put back as a row of columns, which is a shape every window
+    /// can show.
+    pub fn from_shape(shape: Shape, columns: &[(Vec<usize>, usize)], active: usize) -> Self {
+        let mut leaves: Vec<Group> = Vec::new();
         for (tabs, front) in columns {
             let mut group = Group::default();
             for tab in tabs {
-                if groups.columns.iter().any(|column| column.holds(*tab)) {
+                if leaves.iter().any(|column| column.holds(*tab)) {
                     continue;
                 }
                 if group.holds(*tab) {
@@ -153,17 +198,34 @@ impl Groups {
             // A front that is past the column is nowhere: the first tab is
             // in front instead, which is what a window with no front shows.
             group.front = if *front < group.tabs.len() { *front } else { 0 };
-            groups.columns.push(group);
+            leaves.push(group);
         }
-        if !groups.columns.is_empty() {
-            groups.active = active.min(groups.columns.len() - 1);
+        let shape = if shape.leaves() == leaves.len() {
+            shape
+        } else {
+            Shape::of_leaves(leaves.len())
+        };
+        if leaves.is_empty() {
+            // A window always has a column: it shows something, even if that
+            // is nothing yet.
+            leaves.push(Group::default());
         }
-        groups
+        let mut active = active;
+        if leaves.is_empty() {
+            active = 0;
+        } else {
+            active = active.min(leaves.len() - 1);
+        }
+        Groups {
+            shape,
+            leaves,
+            active,
+        }
     }
 
     /// The number of columns.
     pub fn len(&self) -> usize {
-        self.columns.len()
+        self.leaves.len()
     }
 
     /// Which column is the active one.
@@ -173,7 +235,7 @@ impl Groups {
 
     /// The active column.
     pub fn active_group(&self) -> Option<&Group> {
-        self.columns.get(self.active)
+        self.leaves.get(self.active)
     }
 
     /// The tab in front of the active column, by its place in the tab bar.
@@ -183,24 +245,24 @@ impl Groups {
 
     /// The tab in front of a column, by its place in the tab bar.
     pub fn front_of(&self, column: usize) -> Option<usize> {
-        self.columns.get(column).and_then(|group| group.front())
+        self.leaves.get(column).and_then(|group| group.front())
     }
 
     /// The tabs of a column.
     pub fn tabs_of(&self, column: usize) -> &[usize] {
-        self.columns.get(column).map(|group| group.tabs()).unwrap_or(&[])
+        self.leaves.get(column).map(|group| group.tabs()).unwrap_or(&[])
     }
 
     /// Which column shows the tab with that place.
     pub fn column_of(&self, tab: usize) -> Option<usize> {
-        self.columns.iter().position(|group| group.holds(tab))
+        self.leaves.iter().position(|group| group.holds(tab))
     }
 
     /// Makes a column the active one.
     ///
     /// Returns `false` when there is no such column.
     pub fn activate(&mut self, column: usize) -> bool {
-        if column >= self.columns.len() {
+        if column >= self.leaves.len() {
             return false;
         }
         self.active = column;
@@ -213,36 +275,57 @@ impl Groups {
     /// a time, or the two columns would edit the same buffer behind the
     /// person's back.
     pub fn add(&mut self, tab: usize) {
+        if self.leaves.is_empty() {
+            self.leaves.push(Group::default());
+            self.shape = Shape::leaf();
+        }
+        let active = self.active.min(self.leaves.len() - 1);
         // A tab that is already in this column comes to the front without
         // moving: the strip does not shuffle under the cursor.
-        if let Some(column) = self.columns.get(self.active)
-            && column.holds(tab)
-        {
-            self.columns[self.active].front_tab(tab);
+        if self.leaves[active].holds(tab) {
+            self.leaves[active].front_tab(tab);
             return;
         }
-        for group in &mut self.columns {
+        for group in &mut self.leaves {
             group.take(tab);
         }
-        if self.columns.is_empty() {
-            self.columns.push(Group::default());
-        }
-        let active = self.active.min(self.columns.len() - 1);
-        self.columns[active].push(tab);
+        self.leaves[active].push(tab);
     }
 
     /// Opens a new column to the right of the active one, with a tab of its
     /// own, and makes that column the active one.
     ///
+    /// The new column takes the second half of the place the active column
+    /// had: the active column keeps the first half and stays where it was.
+    ///
     /// Returns the place of the new column.
     pub fn split(&mut self, tab: usize) -> usize {
-        if self.columns.is_empty() {
-            self.columns.push(Group::default());
+        self.split_within(Axis::Side, tab)
+    }
+
+    /// Opens a new column **below** the active one, with a tab of its own,
+    /// and makes that column the active one.
+    ///
+    /// Returns the place of the new column.
+    pub fn split_down(&mut self, tab: usize) -> usize {
+        self.split_within(Axis::Stacked, tab)
+    }
+
+    /// Divides the active column in two, and puts a tab of its own in the
+    /// new one.
+    fn split_within(&mut self, axis: Axis, tab: usize) -> usize {
+        if self.leaves.is_empty() {
+            self.leaves.push(Group::default());
+            self.shape = Shape::leaf();
         }
-        let active = self.active.min(self.columns.len() - 1);
+        let active = self.active.min(self.leaves.len() - 1);
+        let Some(shape) = self.shape.split_at(active, axis) else {
+            return active;
+        };
         let mut group = Group::default();
         group.push(tab);
-        self.columns.insert(active + 1, group);
+        self.shape = shape;
+        self.leaves.insert(active + 1, group);
         self.active = active + 1;
         self.active
     }
@@ -256,30 +339,34 @@ impl Groups {
             return false;
         };
         self.active = column;
-        self.columns[column].front_tab(tab);
+        self.leaves[column].front_tab(tab);
         true
     }
 
     /// Takes a tab out of the window.
     ///
     /// The column it was in goes away when it was its last tab, unless it is
-    /// the only column there is: a window always shows something.
+    /// the only column there is: a window always shows something. The place
+    /// that column had is given to its brother.
     pub fn remove(&mut self, tab: usize) -> bool {
         let Some(column) = self.column_of(tab) else {
             return false;
         };
-        self.columns[column].take(tab);
+        self.leaves[column].take(tab);
         // The tabs behind the closed one moved one place forward in the tab
         // bar: the columns have to move them too.
-        for group in &mut self.columns {
+        for group in &mut self.leaves {
             group.shift_after(tab);
         }
-        if self.columns[column].is_empty() && self.columns.len() > 1 {
-            self.columns.remove(column);
+        if self.leaves[column].is_empty() && self.leaves.len() > 1 {
+            self.leaves.remove(column);
+            if let Some(shape) = self.shape.without_leaf(column) {
+                self.shape = shape;
+            }
             if self.active > column {
                 self.active -= 1;
             }
-            self.active = self.active.min(self.columns.len() - 1);
+            self.active = self.active.min(self.leaves.len() - 1);
         }
         true
     }
@@ -320,6 +407,55 @@ mod tests {
         assert_eq!(groups.front(), Some(1));
         // The old column still shows the tab it had.
         assert_eq!(groups.tabs_of(0), &[0]);
+    }
+
+    #[test]
+    fn a_split_to_the_right_keeps_the_columns_in_a_row() {
+        let mut groups = Groups::new();
+        groups.add(0);
+        groups.split(1);
+        groups.split(2);
+        assert_eq!(groups.len(), 3);
+        assert!(!groups.has_stacked());
+    }
+
+    #[test]
+    fn a_split_downwards_puts_the_new_column_under_the_old_one() {
+        let mut groups = Groups::new();
+        groups.add(0);
+        let column = groups.split_down(1);
+        assert_eq!(column, 1);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.has_stacked(), "the window is divided downwards");
+        // The old column is still there, with the tab it had.
+        assert_eq!(groups.tabs_of(0), &[0]);
+        assert_eq!(groups.tabs_of(1), &[1]);
+    }
+
+    #[test]
+    fn a_column_can_be_split_three_times_over() {
+        let mut groups = Groups::new();
+        groups.add(0);
+        groups.split(1);
+        groups.split(2);
+        groups.split(3);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups.front(), Some(3));
+    }
+
+    #[test]
+    fn the_new_column_stays_next_to_the_one_that_was_split() {
+        let mut groups = Groups::new();
+        groups.add(0);
+        groups.split(1);
+        groups.split(2);
+        // The middle column is split: the new one is the third, not the last.
+        groups.activate(1);
+        let column = groups.split(3);
+        assert_eq!(column, 2);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups.tabs_of(1), &[1]);
+        assert_eq!(groups.tabs_of(2), &[3]);
     }
 
     #[test]
@@ -373,6 +509,22 @@ mod tests {
         groups.remove(1);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups.front(), Some(0));
+    }
+
+    #[test]
+    fn a_column_that_goes_away_leaves_its_place_to_its_brother() {
+        let mut groups = Groups::new();
+        groups.add(0);
+        groups.split(1);
+        groups.split(2);
+        // The middle column is the only one with a tab of its own here.
+        groups.remove(1);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.tabs_of(0), &[0]);
+        assert_eq!(groups.tabs_of(1), &[2]);
+        // The shape is a row again: the piece the column had is gone, and its
+        // brother took it.
+        assert!(!groups.has_stacked());
     }
 
     #[test]
@@ -446,5 +598,28 @@ mod tests {
     fn a_front_that_is_past_its_column_is_brought_back() {
         let groups = Groups::from_columns(&[(vec![0, 1], 9)], 0);
         assert_eq!(groups.front(), Some(0));
+    }
+
+    #[test]
+    fn a_window_that_is_put_back_keeps_the_shape_it_had() {
+        // Two columns side by side, the second one divided downwards: three
+        // columns in all.
+        let shape = Shape::of_leaves(2)
+            .split_at(1, Axis::Stacked)
+            .expect("the second column is divided");
+        let groups = Groups::from_shape(shape, &[(vec![0], 0), (vec![1], 0), (vec![2], 0)], 2);
+        assert_eq!(groups.len(), 3);
+        assert!(groups.has_stacked(), "the shape came back with it");
+        assert_eq!(groups.tabs_of(2), &[2]);
+    }
+
+    #[test]
+    fn a_shape_that_does_not_fit_the_columns_is_not_used() {
+        // The shape says three columns, the columns say two.
+        let shape = Shape::of_leaves(3);
+        let groups = Groups::from_shape(shape, &[(vec![0], 0), (vec![1], 0)], 1);
+        assert_eq!(groups.len(), 2);
+        assert!(!groups.has_stacked());
+        assert_eq!(groups.shape().leaves(), 2);
     }
 }
