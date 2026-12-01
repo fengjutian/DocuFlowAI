@@ -26,7 +26,7 @@ use std::{
 
 use codeweaver_text::BufferVersion;
 
-use crate::{Highlight, HighlightPolicy, Language, Syntax};
+use crate::{Foldable, Highlight, HighlightPolicy, Language, Syntax};
 
 /// What the window asks the highlighter for.
 enum Job {
@@ -64,6 +64,11 @@ pub struct Outcome {
     /// There is none when the caret is not next to a bracket, and none when
     /// the document has no grammar to be read with.
     pub matching: Option<Range<usize>>,
+    /// The regions of the text that can be folded.
+    ///
+    /// They are the regions that start on a line that is on screen: a region
+    /// that starts off the screen has no arrow next to it.
+    pub foldables: Vec<Foldable>,
 }
 
 /// Runs the highlighter on a thread of its own.
@@ -228,6 +233,13 @@ fn run(requests: Receiver<Job>, results: std::sync::mpsc::Sender<Outcome>, langu
                     } else {
                         syntax.matching_bracket(&text, caret)
                     };
+                    // The regions that can be folded come from the same tree:
+                    // a region is a node that spans more than one line.
+                    let foldables = if degraded {
+                        Vec::new()
+                    } else {
+                        syntax.foldables_of_text(&text, range.clone())
+                    };
                     outcome = Some(Outcome {
                         version,
                         range,
@@ -235,6 +247,7 @@ fn run(requests: Receiver<Job>, results: std::sync::mpsc::Sender<Outcome>, langu
                         highlights,
                         degraded,
                         matching,
+                        foldables,
                     });
                 }
             }

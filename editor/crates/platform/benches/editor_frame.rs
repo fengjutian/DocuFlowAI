@@ -1,12 +1,12 @@
 //! Benchmarks for the editor body.
 //!
-//! The plan's §9 sets "keyboard input to picture update" at P95 below 16 ms
+//! The plan's 搂9 sets "keyboard input to picture update" at P95 below 16 ms
 //! and asks for a benchmark behind every target. This measures the part of
 //! that budget the editor spends before the GPU is involved: measuring the
 //! text of the visible lines, laying them out, and the lookups a keystroke
 //! does.
 //!
-//! The measurements use the real font stack — measuring needs the font
+//! The measurements use the real font stack 鈥?measuring needs the font
 //! system and the shaping, but no GPU, so the numbers are the ones the
 //! running editor pays.
 //!
@@ -117,6 +117,7 @@ fn bench_layout(lines: usize, visible: usize, cold: bool) -> Measurement {
             VIEWPORT_WIDTH,
             FONT_SIZE,
             LINE_HEIGHT,
+            &[],
             &mut measurer,
         );
         std::hint::black_box(layout.lines.len());
@@ -145,6 +146,7 @@ fn bench_frame_text(lines: usize, visible: usize, cold: bool) -> Measurement {
                 VIEWPORT_WIDTH,
                 FONT_SIZE,
                 LINE_HEIGHT,
+                &[],
                 &mut measurer,
             )
         };
@@ -175,6 +177,7 @@ fn bench_hit_test(lines: usize) -> Measurement {
         VIEWPORT_WIDTH,
         FONT_SIZE,
         LINE_HEIGHT,
+        &[],
         &mut measurer,
     );
     measure(format!("hit_test/{lines}-lines"), 10_000, || {
@@ -202,7 +205,7 @@ fn bench_line_lookup(lines: usize) -> Measurement {
 ///
 /// The warm numbers are the cost of typing: only the line that was typed on
 /// has to be shaped again, so they are far inside the frame budget. They are
-/// the tight budgets, and they are the ones that catch a regression — a
+/// the tight budgets, and they are the ones that catch a regression 鈥?a
 /// dropped cache shows up here as a hundred times the cost.
 ///
 /// The cold numbers are the cost of scrolling to text that was never shaped.

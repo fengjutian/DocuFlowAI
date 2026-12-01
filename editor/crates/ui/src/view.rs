@@ -163,7 +163,7 @@ mod tests {
         use codeweaver_text::Buffer;
         let buffer = Buffer::new(text);
         let mut measurer = MonospaceMeasurer::new(10.0);
-        TextLayout::build(&buffer, 0, 10, 1000.0, 16.0, 20.0, &mut measurer)
+        TextLayout::build(&buffer, 0, 10, 1000.0, 16.0, 20.0, &[], &mut measurer)
     }
 
     #[test]

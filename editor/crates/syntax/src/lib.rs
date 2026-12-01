@@ -14,6 +14,7 @@
 //!   follows the size of the screen and not the size of the document.
 
 pub mod brackets;
+pub mod folding;
 pub mod highlight;
 pub mod language;
 pub mod policy;
@@ -26,6 +27,7 @@ use codeweaver_text::{Buffer, BufferChange, BufferVersion};
 use tree_sitter::{InputEdit, Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
 pub use highlight::{Highlight, HighlightKind};
+pub use folding::Foldable;
 pub use language::Language;
 pub use policy::HighlightPolicy;
 pub use symbols::{Symbol, SymbolKind, SymbolScanner, symbols_of_text};

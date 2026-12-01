@@ -16,13 +16,14 @@
 use std::ops::Range;
 
 use codeweaver_editor_core::Editor;
-use codeweaver_syntax::{Highlight, HighlightPolicy, Language, SyntaxWorker};
+use codeweaver_syntax::{Foldable, Highlight, HighlightPolicy, Language, SyntaxWorker};
 use codeweaver_text::BufferVersion;
 use codeweaver_workspace::Document;
 use codeweaver_workbench::TabId;
 
 use crate::breadcrumbs;
 use crate::editor_view::{EditorView, Mark};
+use crate::folding::Folds;
 use crate::multicursor::ColumnSelection;
 
 /// One open document.
@@ -76,6 +77,16 @@ pub struct EditorPane {
     /// It is found on the highlighter's own thread, because the answer is a
     /// fact about the syntax tree.
     pub matching: Option<Range<usize>>,
+    /// The regions of the document that are folded.
+    ///
+    /// The state of a fold belongs to the file: two columns show two files,
+    /// and each of them folds its own.
+    pub folds: Folds,
+    /// The regions of the document that can be folded.
+    ///
+    /// They are found on the highlighter's own thread, because they are a
+    /// fact about the syntax tree.
+    pub foldables: Vec<Foldable>,
     /// The pieces of the path of this file.
     ///
     /// The path belongs to the file and not to the window: two columns show
@@ -107,6 +118,8 @@ impl EditorPane {
             server_version: None,
             asked: None,
             matching: None,
+            folds: Folds::default(),
+            foldables: Vec::new(),
             crumbs: Vec::new(),
             column: None,
         }
@@ -134,6 +147,8 @@ impl EditorPane {
             server_version: None,
             asked: None,
             matching: None,
+            folds: Folds::default(),
+            foldables: Vec::new(),
             crumbs: Vec::new(),
             column: None,
         }
@@ -165,5 +180,15 @@ impl EditorPane {
             Some(document) => document.is_dirty(&self.editor.text()),
             None => !self.editor.text().is_empty(),
         }
+    }
+
+    /// Tells the view which regions are folded.
+    ///
+    /// The view does not know about the folds: it is told, so that it can
+    /// leave the lines of a folded region out and put the dot at the end of
+    /// the first line of it.
+    pub fn tell_the_view_about_the_folds(&mut self) {
+        let folded = self.folds.folded_regions(self.editor.buffer());
+        self.view.folded = folded;
     }
 }

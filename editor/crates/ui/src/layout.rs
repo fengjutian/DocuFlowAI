@@ -66,6 +66,11 @@ impl TextLayout {
     ///
     /// `first_line` is the first logical line to show, `max_lines` how many
     /// visual lines fit, and `width` how wide they may be.
+    ///
+    /// `hidden_lines` are the logical lines that are not shown at all: the
+    /// lines of a region that is folded away. They are counted from zero and
+    /// they are in the order of the document.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         buffer: &Buffer,
         first_line: usize,
@@ -73,6 +78,7 @@ impl TextLayout {
         width: f32,
         font_size: f32,
         line_height: f32,
+        hidden_lines: &[usize],
         measurer: &mut dyn TextMeasurer,
     ) -> Self {
         let mut layout = TextLayout {
@@ -86,8 +92,20 @@ impl TextLayout {
 
         let total_lines = buffer.line_count();
         let mut logical_line = first_line.min(total_lines.saturating_sub(1));
+        let mut hidden = hidden_lines.iter().peekable();
 
         while layout.lines.len() < max_lines && logical_line < total_lines {
+            // The lines of a folded region are not drawn: the line above them
+            // says that they are there.
+            while hidden.peek().is_some_and(|line| **line < logical_line) {
+                hidden.next();
+            }
+            if hidden.peek().is_some_and(|line| **line == logical_line) {
+                hidden.next();
+                logical_line += 1;
+                continue;
+            }
+
             let text = buffer.line_text(logical_line);
             let line_range = buffer.line_range(logical_line);
             let metrics = measurer.measure(&text, font_size);
@@ -223,7 +241,16 @@ mod tests {
     fn layout_of(text: &str, width: f32, max_lines: usize) -> TextLayout {
         let buffer = Buffer::new(text);
         let mut measurer = MonospaceMeasurer::new(10.0);
-        TextLayout::build(&buffer, 0, max_lines, width, 16.0, 20.0, &mut measurer)
+        TextLayout::build(&buffer, 0, max_lines, width, 16.0, 20.0, &[], &mut measurer)
+    }
+
+    #[test]
+    fn the_lines_that_are_folded_are_not_drawn() {
+        let buffer = Buffer::new("one\ntwo\nthree\nfour\n");
+        let mut measurer = MonospaceMeasurer::new(10.0);
+        let layout = TextLayout::build(&buffer, 0, 10, 1000.0, 16.0, 20.0, &[1], &mut measurer);
+        let texts: Vec<&str> = layout.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, vec!["one", "three", "four", ""]);
     }
 
     #[test]

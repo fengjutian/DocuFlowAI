@@ -15,6 +15,7 @@ mod diff_review;
 pub mod editor_view;
 pub mod file_icons;
 pub mod find;
+mod folding;
 mod git;
 mod groups;
 mod gutter;
@@ -1518,6 +1519,13 @@ impl NativeApplication {
         let caret = pane.editor.caret().0;
         let wanted = wanted_caret(pane.editor.buffer(), caret);
 
+        // The caret cannot be inside a folded region: the text is not on the
+        // screen, and a caret that cannot be seen is a caret that is lost.
+        pane.folds.unfold_at(pane.editor.buffer_mut(), caret);
+        // The view has to know which regions are folded: the lines of a folded
+        // region are not drawn.
+        pane.tell_the_view_about_the_folds();
+
         // A file that is too big is not parsed at all. The decision is made
         // here, on the thread that draws the picture, so the text of a huge
         // file is never copied for a parse that will not happen: the cost of
@@ -1546,10 +1554,17 @@ impl NativeApplication {
         }
         let changed = outcome.highlights != pane.highlights
             || outcome.degraded != pane.degraded
-            || outcome.matching != pane.matching;
+            || outcome.matching != pane.matching
+            || outcome.foldables != pane.foldables;
         pane.highlights = outcome.highlights;
         pane.degraded = outcome.degraded;
         pane.matching = outcome.matching;
+        pane.foldables = outcome.foldables;
+        // A fold whose region is not there any more is forgotten: it would
+        // hide lines that nothing can open again.
+        let shown = pane.view.visible_range();
+        pane.folds
+            .forget_the_gone(pane.editor.buffer_mut(), &pane.foldables, shown);
         changed
     }
 
@@ -2252,6 +2267,10 @@ impl NativeApplication {
                 let text = document.saved_text().to_owned();
                 self.panes[index].editor.load_text(text);
                 self.panes[index].document = Some(document);
+                // The text of the file is new, so the folds of the old text
+                // are of no use any more.
+                let pane = &mut self.panes[index];
+                pane.folds.clear(pane.editor.buffer_mut());
                 self.status = Some(format!("已重新加载 {}", path.display()));
             }
             Err(error) => {
@@ -3191,6 +3210,12 @@ impl NativeApplication {
                 self.press_breadcrumbs(cursor, column, &layout);
                 return;
             }
+            // The strip with the line numbers: the arrow of a region is in it,
+            // and a click on the arrow folds the region or opens it again.
+            if place.gutter.contains(cursor) {
+                self.press_gutter(cursor, column, &layout);
+                return;
+            }
             // The map of the document is on the right of the text: a click on
             // it says where in the file to go.
             if let Some(minimap) = place.minimap
@@ -3232,6 +3257,36 @@ impl NativeApplication {
             add,
         );
         self.keep_caret_visible(scale_factor);
+    }
+
+    /// Handles a click in the strip with the line numbers.
+    ///
+    /// The arrow of a region that can be folded is drawn in that strip: a
+    /// click on it folds the region, and a click on it again opens it.
+    fn press_gutter(&mut self, cursor: Point, column: usize, layout: &WindowLayout) {
+        let Some(place) = layout.columns.get(column) else {
+            return;
+        };
+        let Some(tab) = self.groups.front_of(column) else {
+            return;
+        };
+        let pane = &mut self.panes[tab];
+        let line_height = pane.view.zoom().line_height();
+        for foldable in &pane.foldables {
+            let Some(y) = pane.view.y_of_line(pane.editor.buffer(), foldable.line) else {
+                continue;
+            };
+            if !folding::arrow_rect(place.gutter, y, line_height).contains(cursor) {
+                continue;
+            }
+            // The arrow folds the region, or opens it again.
+            if pane.folds.is_folded(pane.editor.buffer(), foldable) {
+                pane.folds.unfold(pane.editor.buffer_mut(), foldable);
+            } else {
+                pane.folds.fold(pane.editor.buffer_mut(), foldable);
+            }
+            return;
+        }
     }
 
     /// Handles a click in the panel of the debugger.
@@ -4409,6 +4464,13 @@ impl NativeApplication {
                 "  ·  降级模式：文件超过 {} 字节或 {} 行，不做语法高亮",
                 policy.max_bytes, policy.max_lines
             ));
+        }
+        // The regions that are folded are counted: text that is not on the
+        // screen has to be said out loud, or the file looks shorter than it
+        // is.
+        let folds = &self.panes[front_tab(&self.groups)].folds;
+        if !folds.is_empty() {
+            status.push_str(&format!("  ·  折叠 {} 处", folds.len()));
         }
         if let Some(message) = self.status.as_ref() {
             status.push_str(&format!("  ·  {message}"));
@@ -8043,6 +8105,9 @@ fn push_the_text_of_a_column(
     measurer: &mut RendererMeasurer,
 ) {
     let body = layout.body;
+    // The view has to know which regions are folded: the lines of a folded
+    // region are not drawn.
+    pane.tell_the_view_about_the_folds();
     // The pieces of the pane are borrowed apart: the text is drawn with the
     // view of the file, and the path with the marks of the file.
     let EditorPane {
@@ -8051,6 +8116,8 @@ fn push_the_text_of_a_column(
         highlights,
         marks,
         matching,
+        folds,
+        foldables,
         ..
     } = pane;
 
@@ -8074,12 +8141,14 @@ fn push_the_text_of_a_column(
 
     // The line numbers are on the left of the text.
     let current_line = editor.buffer().line_of_offset(editor.caret().0);
+    let arrows = folds.arrows(editor.buffer(), foldables);
     let numbers = gutter::lines(
         editor.buffer(),
         view.visual_lines(),
         layout.gutter,
         current_line,
         view.zoom().line_height(),
+        &arrows,
     );
     gutter::draw(
         scene,
@@ -9843,9 +9912,10 @@ mod tests {
             400.0,
             16.0,
             app.zoom.line_height(),
+            &[],
             &mut measurer,
         );
-        let numbers = gutter::lines(buffer, &text.lines, window.column(0).expect("there is a column").gutter, 0, app.zoom.line_height());
+        let numbers = gutter::lines(buffer, &text.lines, window.column(0).expect("there is a column").gutter, 0, app.zoom.line_height(), &[]);
         assert_eq!(
             numbers.iter().map(|line| line.number).collect::<Vec<_>>(),
             vec![1, 2, 3]
@@ -9959,9 +10029,10 @@ mod tests {
             400.0,
             app.zoom.font_size(),
             line_height,
+            &[],
             &mut measurer,
         );
-        let numbers = gutter::lines(buffer, &text.lines, window.column(0).expect("there is a column").gutter, 0, line_height);
+        let numbers = gutter::lines(buffer, &text.lines, window.column(0).expect("there is a column").gutter, 0, line_height, &[]);
         // The second number is one row of the text lower than the first one:
         // the numbers follow the size of the text.
         let distance = numbers[1].rect.origin.y - numbers[0].rect.origin.y;
@@ -11606,6 +11677,83 @@ mod tests {
         assert!(
             pane.matching.is_none(),
             "a caret that is not next to a bracket has no bracket"
+        );
+    }
+
+    /// An application with a file that has one region that can be folded.
+    fn app_with_a_foldable_region(name: &str) -> NativeApplication {
+        let directory = scratch_dir(name);
+        let file = directory.join("file.rs");
+        fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+
+        let mut app = NativeApplication::new(Some(file)).expect("the application starts");
+        app_with_layout(&mut app);
+        assert!(wait_for_syntax(&mut app), "the highlighter answers");
+        assert_eq!(
+            app.panes[front_tab(&app.groups)].foldables.len(),
+            1,
+            "the function can be folded"
+        );
+        app
+    }
+
+    #[test]
+    fn a_region_that_is_folded_hides_its_lines() {
+        let mut app = app_with_a_foldable_region("folding");
+        let foldable = app.panes[front_tab(&app.groups)].foldables[0];
+        {
+            let pane = &mut app.panes[front_tab(&app.groups)];
+            assert!(pane.folds.fold(pane.editor.buffer_mut(), &foldable));
+        }
+        app.pump_syntax();
+        app_with_layout(&mut app);
+
+        let pane = &app.panes[front_tab(&app.groups)];
+        let texts: Vec<String> = pane
+            .view
+            .visual_lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["fn main() {".to_owned(), String::new()],
+            "the lines of the folded region are not on the screen"
+        );
+    }
+
+    #[test]
+    fn the_status_line_says_how_many_regions_are_folded() {
+        let mut app = app_with_a_foldable_region("folding-status");
+        let foldable = app.panes[front_tab(&app.groups)].foldables[0];
+        {
+            let pane = &mut app.panes[front_tab(&app.groups)];
+            pane.folds.fold(pane.editor.buffer_mut(), &foldable);
+        }
+
+        assert!(
+            app.status_line().contains("折叠 1 处"),
+            "the status line says how much is folded, got {}",
+            app.status_line()
+        );
+    }
+
+    #[test]
+    fn the_caret_opens_the_region_it_is_in() {
+        let mut app = app_with_a_foldable_region("folding-caret");
+        let foldable = app.panes[front_tab(&app.groups)].foldables[0];
+        {
+            let pane = &mut app.panes[front_tab(&app.groups)];
+            pane.folds.fold(pane.editor.buffer_mut(), &foldable);
+        }
+        // The caret goes into the part that is folded away.
+        let pane = &mut app.panes[front_tab(&app.groups)];
+        pane.editor.set_carets(&[TextOffset(15)]);
+
+        app.pump_syntax();
+        assert!(
+            app.panes[front_tab(&app.groups)].folds.is_empty(),
+            "the region the caret is in is open again"
         );
     }
 

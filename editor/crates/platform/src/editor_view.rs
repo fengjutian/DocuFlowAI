@@ -15,6 +15,7 @@ use codeweaver_ui::{
     LineMetrics, TextLayout, TextMeasurer, ViewState, VisualLine, caret_shape, selection_rects,
 };
 
+use crate::folding::{Folded, hidden_lines};
 use crate::minimap::Minimap;
 use crate::zoom::Zoom;
 
@@ -33,6 +34,8 @@ const MATCH_COLOR: Color = Color::rgb(0.34, 0.29, 0.10);
 const CURRENT_MATCH_COLOR: Color = Color::rgb(0.58, 0.46, 0.11);
 /// The color of the bracket that goes with the one next to the caret.
 const BRACKET_COLOR: Color = Color::rgb(0.10, 0.45, 0.42);
+/// The color of the dot that stands for the text that is folded away.
+const FOLDED_COLOR: Color = Color::rgb(0.52, 0.58, 0.68);
 
 /// The color that a kind of text is drawn in.
 ///
@@ -138,6 +141,11 @@ pub struct EditorView {
     drag_index: Option<usize>,
     /// How big the text is drawn.
     zoom: Zoom,
+    /// The regions of the document that are folded.
+    ///
+    /// The lines of a folded region are not drawn; the first line of it stays
+    /// on the screen with a dot at the end of it.
+    pub folded: Vec<Folded>,
     /// What the layout was built from.
     built: Built,
 }
@@ -146,7 +154,7 @@ pub struct EditorView {
 ///
 /// Measuring a line is not free, so the layout is kept until the text, the
 /// scroll position or the size of the body changes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Built {
     version: u64,
     width: f32,
@@ -154,6 +162,8 @@ struct Built {
     first_line: usize,
     /// How big the text was drawn at.
     zoom: f32,
+    /// The regions that were folded when the layout was built.
+    folded: Vec<Folded>,
 }
 
 impl Default for EditorView {
@@ -172,12 +182,14 @@ impl EditorView {
             drag_anchor: None,
             drag_index: None,
             zoom: Zoom::default(),
+            folded: Vec::new(),
             built: Built {
                 version: u64::MAX,
                 width: 0.0,
                 height: 0.0,
                 first_line: 0,
                 zoom: 0.0,
+                folded: Vec::new(),
             },
         }
     }
@@ -210,6 +222,7 @@ impl EditorView {
             height,
             first_line: self.view.first_line,
             zoom: self.zoom.percent,
+            folded: self.folded.clone(),
         };
         if built == self.built {
             return;
@@ -223,6 +236,7 @@ impl EditorView {
             width,
             self.zoom.font_size(),
             line_height,
+            &hidden_lines(&self.folded),
             measurer,
         );
         self.built = built;
@@ -428,6 +442,18 @@ impl EditorView {
         &self.layout.lines
     }
 
+    /// The place of a line of the document on the screen.
+    ///
+    /// Returns the y offset of the first row of the line, counted from the
+    /// top of the body. `None` when the line is not on the screen.
+    pub fn y_of_line(&self, buffer: &Buffer, line: usize) -> Option<f32> {
+        self.layout
+            .lines
+            .iter()
+            .find(|row| buffer.line_of_offset(row.range.start) == line)
+            .map(|row| row.y)
+    }
+
     /// The map of the whole document.
     ///
     /// The map is built again when the text changed: counting the characters
@@ -587,6 +613,26 @@ impl EditorView {
                     clip,
                 );
             }
+        }
+
+        // The text that is folded away is gone, but the line has to say that
+        // it was there: without the dot the line looks like the end of the
+        // text.
+        for region in &self.folded {
+            let Some(line) = self.layout.line_of(region.start) else {
+                continue;
+            };
+            push_text(
+                scene,
+                "…",
+                body.origin.x + line.offset_at(region.start),
+                body.origin.y + line.y,
+                body,
+                clip,
+                FOLDED_COLOR,
+                self.zoom.font_size(),
+                line_height,
+            );
         }
     }
 
@@ -990,6 +1036,37 @@ mod tests {
         assert!(
             !scene.quads.iter().any(|quad| quad.color == BRACKET_COLOR),
             "no bracket is drawn when there is none"
+        );
+    }
+
+    #[test]
+    fn the_text_that_is_folded_away_leaves_a_dot() {
+        let text = "fn main() {\n    let x = 1;\n}\n";
+        let (mut view, editor) = view_of(text);
+        // The region is folded: the first line stays, the rest is gone.
+        view.folded = vec![Folded {
+            line: 0,
+            end_line: 2,
+            start: 10,
+        }];
+        let mut measurer = MonospaceMeasurer::new(10.0);
+        view.layout(editor.buffer(), 1000.0, 200.0, &mut measurer);
+
+        let mut scene = FrameScene::default();
+        view.draw(
+            &mut scene,
+            &editor,
+            "",
+            Rect::new(0.0, 0.0, 1000.0, 200.0),
+            no_overlay(&[]),
+            &mut measurer,
+        );
+
+        let texts: Vec<&str> = scene.glyph_runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["fn main() {", "…"],
+            "the lines of the folded region are not drawn, and the line says that there is more text under it"
         );
     }
 
