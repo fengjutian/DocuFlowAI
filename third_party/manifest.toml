@@ -70,3 +70,117 @@ files = [
   "editor/assets/codicons/LICENSE",
   "editor/assets/codicons/LICENSE-CODE",
 ]
+
+[[dependency]]
+name = "@earendil-works/pi-agent-core"
+version = "1.5.0"
+license = "MIT"
+source = "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.5.0.tgz"
+
+[[dependency]]
+name = "@earendil-works/pi-ai"
+version = "1.5.0"
+license = "MIT"
+source = "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.5.0.tgz"
+
+[[dependency]]
+name = "@tailwindcss/vite"
+version = "4.3.5"
+license = "MIT"
+source = "https://registry.npmjs.org/@tailwindcss/vite/-/vite-4.3.5.tgz"
+
+[[dependency]]
+name = "@tauri-apps/api"
+version = "2.11.1"
+license = "Apache-2.0 OR MIT"
+source = "https://registry.npmjs.org/@tauri-apps/api/-/api-2.11.1.tgz"
+
+[[dependency]]
+name = "@tauri-apps/plugin-opener"
+version = "2.5.0"
+license = "MIT OR Apache-2.0"
+source = "https://registry.npmjs.org/@tauri-apps/plugin-opener/-/plugin-opener-2.5.0.tgz"
+
+[[dependency]]
+name = "class-variance-authority"
+version = "0.7.1"
+license = "Apache-2.0"
+source = "https://registry.npmjs.org/class-variance-authority/-/class-variance-authority-0.7.1.tgz"
+
+[[dependency]]
+name = "clsx"
+version = "2.1.1"
+license = "MIT"
+source = "https://registry.npmjs.org/clsx/-/clsx-2.1.1.tgz"
+
+[[dependency]]
+name = "cn"
+version = "0.5.2"
+license = "MIT"
+source = "https://registry.npmjs.org/cn/-/cn-0.5.2.tgz"
+
+[[dependency]]
+name = "jsonc-parser"
+version = "3.3.1"
+license = "MIT"
+source = "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz"
+
+[[dependency]]
+name = "lucide-react"
+version = "1.70.0"
+license = "ISC"
+source = "https://registry.npmjs.org/lucide-react/-/lucide-react-1.70.0.tgz"
+
+[[dependency]]
+name = "next-themes"
+version = "0.4.6"
+license = "MIT"
+source = "https://registry.npmjs.org/next-themes/-/next-themes-0.4.6.tgz"
+
+[[dependency]]
+name = "radix-ui"
+version = "1.8.1"
+license = "MIT"
+source = "https://registry.npmjs.org/radix-ui/-/radix-ui-1.8.1.tgz"
+
+[[dependency]]
+name = "react"
+version = "19.3.1"
+license = "MIT"
+source = "https://registry.npmjs.org/react/-/react-19.3.1.tgz"
+
+[[dependency]]
+name = "react-dom"
+version = "19.3.1"
+license = "MIT"
+source = "https://registry.npmjs.org/react-dom/-/react-dom-19.3.1.tgz"
+
+[[dependency]]
+name = "react-router-dom"
+version = "7.18.5"
+license = "MIT"
+source = "https://registry.npmjs.org/react-router-dom/-/react-router-dom-7.18.5.tgz"
+
+[[dependency]]
+name = "sonner"
+version = "2.0.8"
+license = "MIT"
+source = "https://registry.npmjs.org/sonner/-/sonner-2.0.8.tgz"
+
+[[dependency]]
+name = "tailwind-merge"
+version = "3.7.0"
+license = "MIT"
+source = "https://registry.npmjs.org/tailwind-merge/-/tailwind-merge-3.7.0.tgz"
+
+[[dependency]]
+name = "tailwindcss"
+version = "4.3.5"
+license = "MIT"
+source = "https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.3.5.tgz"
+
+[[dependency]]
+name = "zustand"
+version = "5.1.0"
+license = "MIT"
+source = "https://registry.npmjs.org/zustand/-/zustand-5.1.0.tgz"

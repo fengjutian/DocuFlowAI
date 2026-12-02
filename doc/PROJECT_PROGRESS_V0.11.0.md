@@ -48,6 +48,22 @@ V0.11.0 先做产品化收口，不继续横向增加协议能力。本期第一
 - 服务端没接幂等服务时，带 key 的请求明确报 501，不静默忽略这个头。
 - 单元测试覆盖：重复 key 复用同一次执行、内容不同冲突、并发只跑一次、重启后仍然复用、不带 key 不受影响。
 
+### DF-1110 CI 发布门禁与依赖登记（父仓库）
+
+问题：仓库现在**一次自动验证都没有**——远端是 `github.com/fengjutian/DocuFlowAI`，但没有 `.github/`，每次推送都要靠人记得跑一遍命令。另外 `third_party/manifest.toml` 里只有编辑器（已独立成 WorkEdit 仓库）的 Rust crate，**这个仓库自己的 Node 依赖一个都没登记**：AGENTS.md 要求「引入依赖要固定版本并更新 `third_party/manifest.toml` 与许可证清单」，这条规矩现在没有落地的地方。
+
+目标：推送即验证；交付物里的每个依赖都登记在案。
+
+验收标准：
+
+- `.github/workflows/ci.yml` 在 push 与 PR 上跑四个门禁：**运行时**（`typecheck` + `npm test`）、**控制台**（`tsc --noEmit` + `vite build`）、**本地开发栈**（Python 语法 + `dev.py --help`）、**第三方依赖登记**（下面那条）。
+- 门禁跑在 **Node 22**（README 声明的最低版本）与 **windows-latest**（本产品的主平台）上。
+- `scripts/check-third-party.py`：两个 Node 项目的**运行时依赖**（不含 devDependencies——构建工具不进交付物）必须在 `third_party/manifest.toml` 里有条目，且**版本与 lock 文件解析出的版本一致**、来源是 npm registry；清单里多余的 npm 条目也要报出来（陈旧条目）。
+- 脚本把「该登记但没登记」的依赖一次列全，而不是报一个走一个。
+- `--write` 可以把缺失条目按 node_modules 里的许可证补进清单（补完仍要用 `--check` 验一遍）。
+- 清单与 `third_party/LICENSES.md` 补齐这 19 个依赖的许可证。
+- **不把需要真实运行时的证据混进 CI**：要模型 key、要活的 Hermes 的那些 `validate:*` 仍然是人工门禁——按仓库规矩，Mock 契约通过与真实运行时通过分开记录，CI 不替代后者。
+
 ### DF-1109 全局审批中心（运行时与控制台）
 
 问题：待审批的权限请求只能在**某一个执行详情页**里看到并处理。一个审批请求在用户看着别的页面时提出来，界面上没有任何地方能看见它——总览的「待审批」数还是客户端从事件流里自己数出来的，与服务端真正的待办未必一致。
