@@ -253,6 +253,11 @@ export interface StartTaskResponse {
   contextSnapshotId: string;
   policySnapshotId: string;
   promptSnapshotId: string;
+  /**
+   * True when this request did not start an execution because the idempotency key had already
+   * produced one (DF-1107). The console says so instead of pretending it just started the work.
+   */
+  idempotentReplay?: boolean;
 }
 
 export interface PolicySnapshotInput {

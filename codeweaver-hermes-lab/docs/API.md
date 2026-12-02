@@ -55,6 +55,26 @@ absent from `approvedSkills` is also 403.
 is an error, never a silent fallback to another runtime. `auto` asks the scheduler to choose
 (D-047).
 
+### Request idempotency (DF-1107)
+
+`POST /api/v1/tasks/{taskId}/executions` accepts an `Idempotency-Key` header (the body may carry
+`idempotencyKey` instead, for a client that cannot set headers). The key names **one request
+intent**:
+
+- The first request with a key starts an execution and answers `201`.
+- The same key with the same request answers `200` with the execution the key already produced and
+  `idempotentReplay: true`. No second execution is started.
+- The same key with a *different* request is `409 idempotency_key_conflict` — answering with either
+  request would be a guess.
+- Two requests with the same key that arrive at the same time produce one execution; the second
+  waits for the first.
+- A request without a key starts a new execution every time.
+
+The index lives in `<dataDir>/idempotency.json`, so a key still names the same execution after the
+server restarts. An index that cannot be read stops the server at startup rather than letting a
+retry start the work twice. A server without the idempotency service answers `501
+idempotency_not_configured` instead of ignoring the header.
+
 `evaluationChecks` are the task's acceptance checks. They are declared by the caller, not by the
 model: the runtime may run them, but it may not write them. A task without declared checks has no
 evidence and its completion gate stays closed (D-049).
@@ -87,4 +107,4 @@ The envelope is exactly design 13:
   (`/executions/{id}/approvals/{requestId}`) is still accepted and routes to the same handler.
 - `retry` and `resume` both go through `coordinator.recover()`; the plan decides. Resume returns 501
   when the runtime cannot resume rather than silently doing a retry.
-- No request-scoped idempotency key yet: two `POST /executions` calls create two runs.
+- WebSocket is not implemented; live events travel over SSE with the design 13 envelope.

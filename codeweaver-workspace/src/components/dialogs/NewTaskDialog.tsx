@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Loader2, Play } from "lucide-react";
 import { toast } from "sonner";
@@ -19,6 +19,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { sha256Hex } from "@/lib/hash";
+import { newIdempotencyKey } from "@/lib/idempotency";
 import { useApiData } from "@/hooks/useApiData";
 import type { StartTaskInput } from "@/lib/types";
 
@@ -67,6 +68,15 @@ export function NewTaskDialog({
   const [templateName, setTemplateName] = useState("default");
   const [templateVersion, setTemplateVersion] = useState("1.0.0");
   const [submitting, setSubmitting] = useState(false);
+  /**
+   * The idempotency key of the submission in flight (DF-1107).
+   *
+   * The key is kept together with the fingerprint of the body it was issued for: a retry of the
+   * same submission reuses the key, and a changed body gets a new one. It survives a failed
+   * request — the request may have reached the server — and is dropped once the submission
+   * succeeded, because the next submission is a new intent.
+   */
+  const intentRef = useRef<{ key: string; fingerprint: string } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   // The runtime that runs the task. `auto` lets the server pick a healthy one; naming a runtime
   // is honoured or refused, never quietly redirected (D-047).
@@ -206,14 +216,28 @@ export function NewTaskDialog({
     setSubmitting(true);
     try {
       const contentHash = await sha256Hex(`${payload.template.name}:${payload.template.version}:${payload.prompt}`);
-      const result = await api.startTask(taskId.trim(), {
-        ...payload,
-        template: { ...payload.template, contentHash }
-      });
-      toast.success(`执行已启动：${result.execution.executionId}`);
+      const body = { ...payload, template: { ...payload.template, contentHash } };
+      // The key names this submission intent (DF-1107). It is bound to the body it was issued for:
+      // a retry of the same submission reuses the key, and a changed body gets a new one — the
+      // server refuses a key that is reused with a different request.
+      const fingerprint = await sha256Hex(JSON.stringify(body));
+      const intent = intentRef.current;
+      const key = intent && intent.fingerprint === fingerprint ? intent.key : newIdempotencyKey();
+      intentRef.current = { key, fingerprint };
+      const result = await api.startTask(taskId.trim(), body, key);
+      // The intent is over. The next submission is a new one, so the same prompt can be run twice
+      // on purpose.
+      intentRef.current = null;
+      if (result.idempotentReplay) {
+        toast.success(`这次执行之前已经启动过，没有新建：${result.execution.executionId}`);
+      } else {
+        toast.success(`执行已启动：${result.execution.executionId}`);
+      }
       onOpenChange(false);
       navigate(`/executions/${result.execution.executionId}`);
     } catch (error) {
+      // The intent is kept: the request may have reached the server, so a retry has to be the
+      // same request. The server answers a repeated key with the execution it already started.
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setSubmitting(false);

@@ -62,18 +62,19 @@ npm run tauri -- dev      # 开发；npm run tauri -- build 产出安装包
 | 页面 | 用到的接口 |
 |---|---|
 | 工作台总览 | `GET /api/v1/runtimes`、`GET /api/v1/usage`、`GET /api/v1/skills`、`GET /api/v1/events` |
-| Runtime 管理 | `GET /api/v1/runtimes`、`POST /api/v1/runtimes/{id}/health-check` |
-| 执行与事件 | `POST /api/v1/tasks/{taskId}/executions`、`GET /api/v1/events`、`GET /api/v1/executions/{id}/events` |
-| 执行详情 | `GET /api/v1/executions/{id}`、`POST .../cancel|retry|resume`、`GET .../approvals`、`POST .../approvals/{requestId}`、`GET .../usage`、`GET .../skills` |
+| Runtime 管理 | `GET /api/v1/runtimes`、`POST /api/v1/runtimes/{id}/health-check`、`POST /api/v1/runtimes/{id}/enable|disable` |
+| 执行与事件 | `POST /api/v1/tasks/{taskId}/executions`、`GET /api/v1/executions`、`GET /api/v1/events`、`GET /api/v1/executions/{id}/events` |
+| 执行详情 | `GET /api/v1/executions/{id}`、`POST .../cancel|retry|resume|follow-up`、`GET .../approvals`、`POST .../approvals/{requestId}`、`GET .../usage`、`GET .../skills` |
 | 技能管理 | `GET/POST /api/v1/skills` |
 | 用量统计 | `GET /api/v1/usage` |
 | 提交追溯 | `GET /api/v1/trace/commits/{sha}` |
 
-`POST /api/v1/runtimes/{id}/disable` 在设计 12.1 中定义但服务端尚未实现，界面上该按钮保持禁用并注明原因，不做假动作。
+`POST /api/v1/runtimes/{id}/disable` 与 `.../enable` 都已实现：禁用只停止接新任务，已经在跑的会话保留，接口会把这个事实一起返回。
 
 ## 几个刻意的设计决定
 
-- **执行列表来自事件流。** 服务端没有"列出执行"的接口，journal 也是按执行存放的。因此工作台与执行页的执行清单由 `GET /api/v1/events` 的实时事件推导，并额外提供"按执行 ID 直接打开"以覆盖客户端打开前就已完成的任务。
+- **执行列表来自服务端清单，再和实时事件流合起来。** 服务端的 `GET /api/v1/executions` 是 journal 自己的账本，知道**每一次**执行——包括控制台没连着的时候跑的那些；实时流只知道它看见过的执行，但知道它们此刻的状态。两侧按执行 ID 合成一行，不重复列（`mergeExecutionSummaries`）。断线期间新产生的执行从清单里补回。
+- **一次提交意图只跑一次。** 「新建执行」每次提交带一个幂等键（`Idempotency-Key`），请求失败后重试沿用同一个键，请求内容变了就换新键。服务端因此不会把一次重试变成两次执行；服务端答「这次执行之前已经启动过」时，界面照实说明，不假装刚启动。
 - **收到最后一条消息 ≠ 成功。** 执行完成与否看终态和评估证据（完成门禁）。门禁不通过时界面照实显示"已失败 / 无评估结果"。
 - **断线可恢复。** SSE 不可用时自动降级为按 `since` 轮询 journal；重连后按 sequence 补齐，不会静默丢事件。
 - **技能校验和在客户端算。** 服务端要求 SHA-256，界面让用户填技能正文，客户端算哈希后只提交清单，不上传正文。

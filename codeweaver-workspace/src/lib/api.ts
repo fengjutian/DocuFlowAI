@@ -47,6 +47,8 @@ interface RequestOptions {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
+  /** Extra headers, for example the idempotency key of a request intent. */
+  headers?: Record<string, string>;
 }
 
 function authHeaders(): Record<string, string> {
@@ -64,6 +66,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       headers: {
         Accept: "application/json",
         ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(options.headers ?? {}),
         ...authHeaders()
       },
       ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
@@ -141,10 +144,17 @@ export const api = {
       body: { runtimeId, actor: "console" }
     }),
 
-  startTask: (taskId: string, input: StartTaskInput) =>
+  /**
+   * Starts an execution.
+   *
+   * `idempotencyKey` names one submission intent: the server answers a repeated key with the
+   * execution it already started, instead of starting a second one (DF-1107).
+   */
+  startTask: (taskId: string, input: StartTaskInput, idempotencyKey?: string) =>
     request<StartTaskResponse>(`/api/v1/tasks/${encodeURIComponent(taskId)}/executions`, {
       method: "POST",
-      body: input
+      body: input,
+      ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {})
     }),
 
   getExecution: (executionId: string) =>

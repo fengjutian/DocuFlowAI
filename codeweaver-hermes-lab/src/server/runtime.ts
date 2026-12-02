@@ -19,6 +19,8 @@ import { JsonlJournalStore, type JournalEntry, type JournalStore } from "../jour
 import { ExecutionCoordinator } from "../orchestrator/execution-coordinator.js";
 import { SubagentManager } from "../orchestrator/subagent-manager.js";
 import { ImmutableRecordStore } from "../persistence/record-store.js";
+import { IdempotencyStore } from "../persistence/idempotency-store.js";
+import { IdempotencyService } from "../tasks/idempotency.js";
 import {
   assertContextSnapshot,
   assertPolicySnapshot,
@@ -126,6 +128,11 @@ export function createRuntime(config: RuntimeConfig): Runtime {
   };
   const journal = new JsonlJournalStore(resolve(config.dataDir, "journal"));
   const bus = new EventBus();
+  // The idempotency index (DF-1107): which request keys already produced an execution. It is
+  // loaded at startup like the runtime configuration, because an index that cannot be read would
+  // make a retry start the work twice.
+  const idempotencyStore = new IdempotencyStore(config.dataDir);
+  const idempotency = new IdempotencyService(idempotencyStore);
   const usage = new UsageLedger(
     new ImmutableRecordStore<UsageRecord>(config.dataDir, "usage")
   );
@@ -296,12 +303,16 @@ export function createRuntime(config: RuntimeConfig): Runtime {
       subagents,
       runtimeConfig,
       skills: { registry: skillRegistry, bindings: skillBindings },
+      idempotency,
       ...(config.token ? { token: config.token } : {})
     },
     ready: async () => {
       // The configuration comes first. A configuration that cannot be read stops the server before
       // it accepts any work, instead of after it has already routed some (DF-0302).
       await runtimeConfig.load();
+      // Same posture for the idempotency index: an unreadable index would let a retry start a
+      // second execution, so the server says so instead of guessing.
+      await idempotencyStore.load();
       await usage.load();
       await skillBindings.load();
       await skillRegistry.load();

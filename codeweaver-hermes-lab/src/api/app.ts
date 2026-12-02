@@ -12,6 +12,12 @@ import type { ExecutionCoordinator } from "../orchestrator/execution-coordinator
 import type { ExecutionCheckpoint } from "../journal/checkpoint.js";
 import type { TaskExecutionService, StartTaskRequest } from "../tasks/task-execution-service.js";
 import { SkillDeniedError } from "../tasks/task-execution-service.js";
+import {
+  IdempotencyConflictError,
+  IdempotencyPersistenceError,
+  type IdempotencyService
+} from "../tasks/idempotency.js";
+import { fingerprintOf } from "../persistence/idempotency-store.js";
 import type { EvaluationCheckSpec } from "../evaluation/evaluation.js";
 import type { CommandApproval } from "../evaluation/command-policy.js";
 import { validateSandboxLimits, type SandboxLimits } from "../evaluation/sandbox-limits.js";
@@ -49,6 +55,11 @@ export interface ApiDependencies {
   runtimeConfig?: RuntimeConfigService;
   /** Optional subagent spawning; absent means the server cannot delegate to a child execution. */
   subagents?: SubagentManager;
+  /**
+   * Optional request-level idempotency (DF-1107). Absent means a request that carries an
+   * `Idempotency-Key` is refused with 501 instead of quietly starting a second execution.
+   */
+  idempotency?: IdempotencyService;
   /** When set, every request must present `Authorization: Bearer <token>`. */
   token?: string;
   now?: () => Date;
@@ -71,6 +82,9 @@ export class ApiError extends Error {
 }
 
 const MAX_BODY_BYTES = 1_000_000;
+
+/** How long an idempotency key may be. Long enough for a UUID or a content hash, short enough to store. */
+const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
 
 /**
  * Origins allowed to call this server from a browser context.
@@ -103,7 +117,7 @@ function applyCors(request: IncomingMessage, response: ServerResponse): boolean 
   response.setHeader("Access-Control-Allow-Origin", origin);
   response.setHeader("Vary", "Origin");
   response.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
-  response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID");
+  response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, Idempotency-Key");
   response.setHeader("Access-Control-Expose-Headers", "Content-Type");
   return true;
 }
@@ -161,7 +175,9 @@ async function handleRequest(
     if (!authorize(request, deps, response)) return;
 
     const body = method === "POST" || method === "PATCH" ? await readJsonBody(request) : undefined;
-    const result = await route(method, url, body, deps);
+    const result = await route(method, url, body, deps, {
+      idempotencyHeader: readIdempotencyHeader(request)
+    });
     sendJson(response, result.status, result.body);
   } catch (error) {
     const mapped = mapError(error);
@@ -175,11 +191,18 @@ interface RouteResult {
   body: unknown;
 }
 
+/** What the transport layer knows that the routing rules need. */
+interface RouteContext {
+  /** The raw `Idempotency-Key` header, when the client sent one. */
+  idempotencyHeader?: string | undefined;
+}
+
 async function route(
   method: string,
   url: URL,
   body: unknown,
-  deps: ApiDependencies
+  deps: ApiDependencies,
+  context: RouteContext
 ): Promise<RouteResult> {
   const segments = url.pathname.split("/").filter(Boolean);
 
@@ -332,14 +355,80 @@ async function route(
   if (method === "POST" && matches(segments, ["api", "v1", "tasks", ":taskId", "executions"])) {
     const taskId = segments[3]!;
     const request = toStartTaskRequest(taskId, body);
-    const result = await deps.taskService.startTask(request);
+    const idempotencyKey = readIdempotencyKey(context.idempotencyHeader, body);
+    if (!idempotencyKey) {
+      // No key: every request is its own intent, so every request starts its own execution.
+      const result = await deps.taskService.startTask(request);
+      return {
+        status: 201,
+        body: {
+          execution: result.execution,
+          contextSnapshotId: result.contextSnapshot.id,
+          policySnapshotId: result.policySnapshot.id,
+          promptSnapshotId: result.promptSnapshot.id,
+          idempotentReplay: false
+        }
+      };
+    }
+    if (!deps.idempotency) {
+      throw new ApiError(
+        501,
+        "idempotency_not_configured",
+        "This server does not support request idempotency; remove the Idempotency-Key header or use a server that does"
+      );
+    }
+    // The fingerprint is taken from the normalized request, not from the raw body: two requests
+    // that say the same thing in a different key order are the same request.
+    const fingerprint = fingerprintOf(request);
+    const outcome = await deps.idempotency.start({
+      taskId,
+      key: idempotencyKey,
+      fingerprint,
+      start: async () => {
+        const result = await deps.taskService.startTask(request);
+        return {
+          facts: {
+            executionId: result.execution.executionId,
+            runtimeType: result.execution.runtimeType,
+            contextSnapshotId: result.contextSnapshot.id,
+            policySnapshotId: result.policySnapshot.id,
+            promptSnapshotId: result.promptSnapshot.id
+          },
+          value: result
+        };
+      }
+    });
+
+    if (!outcome.replayed) {
+      const result = outcome.value!;
+      return {
+        status: 201,
+        body: {
+          execution: result.execution,
+          contextSnapshotId: result.contextSnapshot.id,
+          policySnapshotId: result.policySnapshot.id,
+          promptSnapshotId: result.promptSnapshot.id,
+          idempotentReplay: false
+        }
+      };
+    }
+
+    // A replay answers with the execution the key already produced. Its status is read live,
+    // because the execution may have finished since the first request — the answer is about the
+    // execution, not about the moment the key was first used.
+    const detail = await describeExecution(outcome.facts.executionId, deps);
     return {
-      status: 201,
+      status: 200,
       body: {
-        execution: result.execution,
-        contextSnapshotId: result.contextSnapshot.id,
-        policySnapshotId: result.policySnapshot.id,
-        promptSnapshotId: result.promptSnapshot.id
+        execution: {
+          executionId: outcome.facts.executionId,
+          runtimeType: outcome.facts.runtimeType,
+          status: detail.status
+        },
+        contextSnapshotId: outcome.facts.contextSnapshotId,
+        policySnapshotId: outcome.facts.policySnapshotId,
+        promptSnapshotId: outcome.facts.promptSnapshotId,
+        idempotentReplay: true
       }
     };
   }
@@ -706,7 +795,18 @@ async function listExecutions(deps: ApiDependencies): Promise<unknown> {
   return { executions };
 }
 
-async function describeExecution(executionId: string, deps: ApiDependencies): Promise<unknown> {
+/** What the server knows about one execution, as the detail endpoint reports it. */
+interface ExecutionDescription {
+  executionId: string;
+  runtimeId?: string | undefined;
+  live: boolean;
+  status: string;
+  checkpoint: ExecutionCheckpoint;
+  pendingApprovals: RuntimePermissionRequest[];
+  completion: unknown;
+}
+
+async function describeExecution(executionId: string, deps: ApiDependencies): Promise<ExecutionDescription> {
   const checkpoint = await assertExecutionRecorded(executionId, deps);
   // A restart empties the coordinator's live sessions but not the journal, so an execution can be
   // recorded and fully readable while nothing about it runs in this process any more. The adapter
@@ -897,6 +997,66 @@ function readJsonBody(request: IncomingMessage): Promise<unknown> {
     });
     request.on("error", rejectBody);
   });
+}
+
+/** The raw `Idempotency-Key` header, when the client sent exactly one. */
+function readIdempotencyHeader(request: IncomingMessage): string | undefined {
+  const raw = request.headers["idempotency-key"];
+  if (raw === undefined) return undefined;
+  if (Array.isArray(raw)) {
+    throw new ApiError(400, "invalid_idempotency_key", "The Idempotency-Key header was sent more than once");
+  }
+  return raw;
+}
+
+/**
+ * The key this request claims, from the header or from the body.
+ *
+ * A key names one request intent. It has to be printable and short enough to store, and it must
+ * not be empty: an empty key is not a key, and treating it as one would silently dedupe unrelated
+ * requests into one execution.
+ */
+function readIdempotencyKey(header: string | undefined, body: unknown): string | undefined {
+  const fromBody = readBodyIdempotencyKey(body);
+  const headerKey = header?.trim();
+  const bodyKey = fromBody?.trim();
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    throw new ApiError(
+      400,
+      "invalid_idempotency_key",
+      "The Idempotency-Key header and the body's idempotencyKey are different keys"
+    );
+  }
+  const key = headerKey ?? bodyKey;
+  if (key === undefined) return undefined;
+  if (key === "") {
+    throw new ApiError(
+      400,
+      "invalid_idempotency_key",
+      "The Idempotency-Key is empty; omit it to start a new execution every time"
+    );
+  }
+  if (key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw new ApiError(
+      400,
+      "invalid_idempotency_key",
+      `The Idempotency-Key is longer than ${MAX_IDEMPOTENCY_KEY_LENGTH} characters`
+    );
+  }
+  if (/[\u0000-\u001F\u007F]/.test(key)) {
+    throw new ApiError(400, "invalid_idempotency_key", "The Idempotency-Key contains control characters");
+  }
+  return key;
+}
+
+function readBodyIdempotencyKey(body: unknown): string | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const value = (body as Record<string, unknown>)["idempotencyKey"];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ApiError(400, "invalid_idempotency_key", "The body's idempotencyKey must be a string");
+  }
+  return value;
 }
 
 function toStartTaskRequest(taskId: string, body: unknown): StartTaskRequest {
@@ -1341,6 +1501,12 @@ function mapError(error: unknown): { status: number; code: string; message: stri
   }
   if (error instanceof SkillConflictError) {
     return { status: 409, code: "skill_conflict", message: error.message };
+  }
+  if (error instanceof IdempotencyConflictError) {
+    return { status: 409, code: "idempotency_key_conflict", message: error.message };
+  }
+  if (error instanceof IdempotencyPersistenceError) {
+    return { status: 500, code: "idempotency_not_recorded", message: error.message };
   }
   if (error instanceof SkillNotFoundError) {
     return { status: 404, code: "skill_not_found", message: error.message };
