@@ -29,10 +29,15 @@ function adapter(options: {
   };
 }
 
-function registryWith(entries: Array<{ id: string; adapter: AgentRuntimeAdapter }>): AgentRuntimeRegistry {
+function registryWith(entries: Array<{ id: string; adapter: AgentRuntimeAdapter; priority?: number }>): AgentRuntimeRegistry {
   const registry = new AgentRuntimeRegistry();
   for (const entry of entries) {
-    registry.register({ id: entry.id, runtimeType: "hermes", adapter: entry.adapter });
+    registry.register({
+      id: entry.id,
+      runtimeType: "hermes",
+      adapter: entry.adapter,
+      ...(entry.priority !== undefined ? { priority: entry.priority } : {})
+    });
   }
   return registry;
 }
@@ -143,4 +148,160 @@ test("filters by runtime type before scheduling", async () => {
 
   assert.equal((await scheduler.select({ runtimeType: "native" })).runtimeId, "n");
   await assert.rejects(scheduler.select({ runtimeType: "acp" }), /No runtime is registered/);
+});
+
+/**
+ * Score-aware routing (DF-1114).
+ *
+ * The score may decide only when the operator turned it on, when the runtime has enough recorded
+ * executions to be a ranking at all, and when there is no tie. Everything else falls back to the
+ * strategy that was already there.
+ */
+
+function scoreSnapshot(runtimeId: string, score: number | null, executions: number) {
+  return { runtimeId, score, executions };
+}
+
+test("the score does not decide while score-aware routing is off", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => false,
+    scores: async () => [scoreSnapshot("a", 10, 50), scoreSnapshot("b", 90, 50)]
+  });
+
+  assert.equal((await scheduler.select()).runtimeId, "a");
+});
+
+test("the highest score decides inside the top tier when score-aware routing is on", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => true,
+    scores: async () => [scoreSnapshot("a", 10, 50), scoreSnapshot("b", 90, 50)]
+  });
+
+  assert.equal((await scheduler.select()).runtimeId, "b");
+});
+
+test("too few recorded executions do not decide anything", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => true,
+    minScoredExecutions: 3,
+    scores: async () => [scoreSnapshot("a", 10, 50), scoreSnapshot("b", 90, 2)]
+  });
+
+  // "b" has the better score but only two recorded runs: a score is not a ranking yet.
+  assert.equal((await scheduler.select()).runtimeId, "a");
+});
+
+test("a runtime without a score is not pushed down by the missing measurement", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => true,
+    scores: async () => [scoreSnapshot("a", 10, 50), scoreSnapshot("b", null, 50)]
+  });
+
+  assert.equal((await scheduler.select()).runtimeId, "a");
+});
+
+test("the default runtime still wins over a higher score", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    defaultRuntimeId: () => "a",
+    scoreAware: () => true,
+    scores: async () => [scoreSnapshot("a", 10, 50), scoreSnapshot("b", 90, 50)]
+  });
+
+  assert.equal((await scheduler.select()).runtimeId, "a");
+});
+
+test("a score does not pull work out of a lower tier", async () => {
+  const registry = registryWith([
+    { id: "top", adapter: adapter(), priority: 10 },
+    { id: "bottom", adapter: adapter(), priority: 0 }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => true,
+    scores: async () => [scoreSnapshot("top", 10, 50), scoreSnapshot("bottom", 99, 50)]
+  });
+
+  // The tier is a deliberate choice to keep a runtime idle; a score does not overrule it.
+  assert.equal((await scheduler.select()).runtimeId, "top");
+});
+
+test("a tie leaves the decision to the strategy", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => true,
+    scores: async () => [scoreSnapshot("a", 80, 50), scoreSnapshot("b", 80, 50)]
+  });
+
+  assert.equal((await scheduler.select()).runtimeId, "a");
+});
+
+test("a score that cannot be read does not break the routing", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => true,
+    scores: async () => {
+      throw new Error("journal unreadable");
+    }
+  });
+
+  assert.equal((await scheduler.select()).runtimeId, "a");
+  // The reason is kept, so the console can say why the score did not decide.
+  assert.equal(scheduler.lastScoreError, "journal unreadable");
+});
+
+test("the scores are read once per cache window", async () => {
+  const registry = registryWith([
+    { id: "a", adapter: adapter() },
+    { id: "b", adapter: adapter() }
+  ]);
+  let reads = 0;
+  const scheduler = new RuntimeScheduler(registry, {
+    strategy: "first_healthy",
+    scoreAware: () => true,
+    scoreTtlMs: 60_000,
+    scores: async () => {
+      reads += 1;
+      return [scoreSnapshot("a", 10, 50), scoreSnapshot("b", 90, 50)];
+    }
+  });
+
+  await scheduler.select();
+  await scheduler.select();
+
+  assert.equal(reads, 1);
+  assert.equal((await scheduler.currentScores()).get("b")?.score, 90);
+  assert.equal(reads, 1);
 });

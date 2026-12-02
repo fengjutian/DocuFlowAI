@@ -34,7 +34,8 @@ function observation(overrides: Partial<RuntimeExecutionObservation> = {}): Runt
     messageDeltaCount: 0,
     messageCompletedCount: 1,
     resumeObserved: false,
-    skillBound: false,
+    skillsBound: 0,
+    skillsDelivered: 0,
     subAgentObserved: false,
     ...overrides
   };
@@ -72,7 +73,9 @@ test("an execution with no records scores nothing rather than zero", () => {
     "capabilityRealization",
     "costEfficiency",
     "evaluationOutcome",
-    "reliability"
+    "reliability",
+    "skillDelivery",
+    "skillOutcome"
   ]);
   assert.equal(result.metrics.executions, 0);
   assert.equal(result.metrics.successRate, null);
@@ -448,4 +451,76 @@ test("every capability key is covered by the declared set", () => {
     "subAgents",
     "toolEvents"
   ]);
+});
+
+test("a runtime that never carried a skill has no skill score, not a zero", () => {
+  const result = score([observation({ terminalStatus: "succeeded" })]);
+
+  assert.equal(result.dimensions.find(item => item.key === "skillDelivery")?.measured, false);
+  assert.equal(result.dimensions.find(item => item.key === "skillOutcome")?.measured, false);
+  assert.ok(result.unmeasuredDimensions.includes("skillDelivery"));
+  assert.ok(result.unmeasuredDimensions.includes("skillOutcome"));
+});
+
+test("skill delivery counts what actually reached the runtime, not what was bound", () => {
+  const result = score([
+    observation({ executionId: "a", skillsBound: 2, skillsDelivered: 2 }),
+    observation({ executionId: "b", skillsBound: 1, skillsDelivered: 0 })
+  ]);
+
+  const dimension = result.dimensions.find(item => item.key === "skillDelivery");
+  assert.equal(dimension?.measured, true);
+  // Two of the three bound skills reached the runtime; the third one never got there.
+  assert.equal(dimension?.score, 0.667);
+  assert.deepEqual(dimension?.raw, { bound: 3, delivered: 2 });
+});
+
+test("the skill outcome counts only the evaluated runs that carried a skill", () => {
+  const result = score([
+    observation({ executionId: "a", skillsBound: 1, evaluationVerdict: "passed" }),
+    observation({ executionId: "b", skillsBound: 1, evaluationVerdict: "blocked" }),
+    observation({ executionId: "c", skillsBound: 1 }),
+    // A run without a skill is not part of the skill outcome, however it ended.
+    observation({ executionId: "d", evaluationVerdict: "failed" })
+  ]);
+
+  const dimension = result.dimensions.find(item => item.key === "skillOutcome");
+  assert.equal(dimension?.measured, true);
+  // A blocked check is not a pass, and an unevaluated run is left out of both sides (D-020).
+  assert.equal(dimension?.score, 0.5);
+  assert.deepEqual(dimension?.raw, { evaluated: 2, passed: 1 });
+});
+
+test("the journal says which skills were bound and which were delivered", () => {
+  const entries: JournalEntry[] = [
+    {
+      executionId: "exec-11",
+      sequence: 1,
+      kind: "audit",
+      category: "skill.bound",
+      recordedAt: "2026-11-11T00:00:00.000Z",
+      payload: { skillId: "greeting-protocol" }
+    },
+    {
+      executionId: "exec-11",
+      sequence: 2,
+      kind: "audit",
+      category: "skill.delivered",
+      recordedAt: "2026-11-11T00:00:01.000Z",
+      payload: { skillId: "greeting-protocol" }
+    },
+    {
+      executionId: "exec-11",
+      sequence: 3,
+      kind: "audit",
+      category: "skill.delivered",
+      recordedAt: "2026-11-11T00:00:02.000Z",
+      payload: { skillId: "second-skill" }
+    }
+  ];
+
+  const record = observationsFromJournal(entries)[0]!;
+
+  assert.equal(record.skillsBound, 1);
+  assert.equal(record.skillsDelivered, 2);
 });

@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AgentRuntimeRegistry } from "../../adapters/runtime-registry.js";
+import { RuntimeConfigService } from "../../adapters/runtime-config-service.js";
+import { RuntimeConfigStore } from "../../persistence/runtime-config.js";
+import { RuntimeConfigAuditLog } from "../../persistence/runtime-config-audit.js";
 import { createApiServer, type ApiDependencies } from "../../api/app.js";
 import { EventBus } from "../../api/event-bus.js";
 import { UsageLedger } from "../../accounting/usage.js";
@@ -43,6 +49,8 @@ async function harness(options: {
    * as such, not as "there is nothing waiting".
    */
   pendingReadFails?: boolean;
+  /** Whether the server has a persisted runtime configuration wired. */
+  withRuntimeConfig?: boolean;
 } = {}): Promise<Harness> {
   const starts: StartTaskRequest[] = [];
   const cancelled: string[] = [];
@@ -176,6 +184,18 @@ async function harness(options: {
     }
   } as unknown as TaskExecutionService;
 
+  // The configuration is wired with the same registry the API reports, so a change made through
+  // the API is a change of the configuration the server actually uses.
+  const configRoot = options.withRuntimeConfig ? await mkdtemp(join(tmpdir(), "codeweaver-api-config-")) : undefined;
+  const runtimeConfig = configRoot
+    ? new RuntimeConfigService({
+        registry,
+        store: new RuntimeConfigStore(configRoot),
+        audit: new RuntimeConfigAuditLog(configRoot)
+      })
+    : undefined;
+  if (runtimeConfig) await runtimeConfig.load();
+
   const deps: ApiDependencies = {
     registry,
     coordinator,
@@ -184,12 +204,16 @@ async function harness(options: {
     bus,
     ...(options.token ? { token: options.token } : {}),
     ...(options.usage ? { usage: options.usage } : {}),
-    ...(options.skills ? { skills: options.skills } : {})
+    ...(options.skills ? { skills: options.skills } : {}),
+    ...(runtimeConfig ? { runtimeConfig } : {})
   };
   const server = await createApiServer(deps).listen(0);
   return {
     url: server.url,
-    close: server.close,
+    close: async () => {
+      await server.close();
+      if (configRoot) await rm(configRoot, { recursive: true, force: true });
+    },
     starts,
     cancelled,
     approvals,
@@ -320,6 +344,62 @@ test("a runtime id of 'scores' is not mistaken for a runtime name", async () => 
     // The literal route wins over the `:id` wildcard, and a real name still resolves as a runtime.
     const named = await fetch(`${app.url}/api/v1/runtimes/hermes-local`);
     assert.equal(named.status, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test("the routing switch is off by default and can be turned on (DF-1114)", async () => {
+  const app = await harness({ withRuntimeConfig: true });
+  try {
+    const described = await fetch(`${app.url}/api/v1/runtimes/config`);
+    const configBody = await described.json() as { routing: { scoreAware: boolean } };
+    assert.equal(configBody.routing.scoreAware, false);
+
+    const turnedOn = await fetch(`${app.url}/api/v1/runtimes/routing`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scoreAware: true })
+    });
+    assert.equal(turnedOn.status, 200);
+    assert.deepEqual(await turnedOn.json(), { routing: { scoreAware: true } });
+
+    // And it is on the record, not just in memory.
+    const history = await fetch(`${app.url}/api/v1/runtimes/config/history`);
+    const historyBody = await history.json() as {
+      history: Array<{ action: string; changes: Array<{ field: string; to: unknown }> }>;
+    };
+    const entry = historyBody.history.find(item => item.action === "routing");
+    assert.ok(entry, "the routing change is audited");
+    assert.deepEqual(entry!.changes, [{ field: "routing.scoreAware", from: false, to: true }]);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a routing request that is not a boolean is refused", async () => {
+  const app = await harness();
+  try {
+    const response = await fetch(`${app.url}/api/v1/runtimes/routing`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scoreAware: "yes" })
+    });
+    assert.equal(response.status, 400);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a server without a runtime configuration says so instead of pretending", async () => {
+  const app = await harness();
+  try {
+    const response = await fetch(`${app.url}/api/v1/runtimes/routing`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ scoreAware: true })
+    });
+    assert.equal(response.status, 501);
   } finally {
     await app.close();
   }

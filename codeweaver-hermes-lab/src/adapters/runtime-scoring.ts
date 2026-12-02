@@ -67,7 +67,10 @@ export interface RuntimeExecutionObservation {
   messageCompletedCount: number;
   /** A second `execution.started` for the same execution id means the run was resumed. */
   resumeObserved: boolean;
-  skillBound: boolean;
+  /** How many skills were bound to this execution. */
+  skillsBound: number;
+  /** How many skills were actually delivered into this execution's prompt. */
+  skillsDelivered: number;
   subAgentObserved: boolean;
   promptTokens?: number;
   completionTokens?: number;
@@ -186,7 +189,9 @@ export const DIMENSION_WEIGHTS: Readonly<Record<string, number>> = {
   cancellationHonesty: 0.2,
   capabilityRealization: 0.25,
   evaluationOutcome: 0.15,
-  costEfficiency: 0.05
+  costEfficiency: 0.05,
+  skillDelivery: 0.05,
+  skillOutcome: 0.05
 };
 
 const TERMINAL_BY_EVENT: Readonly<Record<string, RuntimeTerminalStatus>> = {
@@ -335,6 +340,40 @@ export function scoreRuntime(input: RuntimeScoreInput): RuntimeScore {
       "missing target is not a failure. Cost carries the smallest weight on purpose: it must never " +
       "outrank correctness.",
     raw: { tokensPerSuccessfulExecution: tokensPerSuccess ?? null, budget: budget ?? null }
+  });
+
+  // The skill path, measured: what was bound, what actually reached the runtime, and how the runs
+  // that carried a skill ended. Both dimensions stay unmeasured until there is evidence, so a
+  // runtime that never carried a skill is not pushed down by them.
+  const skillsBound = executions.reduce((sum, item) => sum + item.skillsBound, 0);
+  const skillsDelivered = executions.reduce((sum, item) => sum + item.skillsDelivered, 0);
+  const skillExecutions = executions.filter(item => item.skillsBound > 0);
+  dimensions.push({
+    key: "skillDelivery",
+    weight: DIMENSION_WEIGHTS["skillDelivery"]!,
+    effectiveWeight: 0,
+    measured: skillsBound > 0,
+    score: skillsBound > 0 ? rate(skillsDelivered, skillsBound) : null,
+    detail:
+      "skills delivered into the prompt / skills bound to the execution. Binding a skill and " +
+      "delivering it are two recorded facts; a skill that never reached the runtime is a delivery " +
+      "that did not happen, not a binding that counted.",
+    raw: { bound: skillsBound, delivered: skillsDelivered }
+  });
+
+  const skillEvaluations = skillExecutions.filter(item => item.evaluationVerdict !== undefined);
+  const skillEvaluationsPassed = skillEvaluations.filter(item => item.evaluationVerdict === "passed").length;
+  dimensions.push({
+    key: "skillOutcome",
+    weight: DIMENSION_WEIGHTS["skillOutcome"]!,
+    effectiveWeight: 0,
+    measured: skillEvaluations.length > 0,
+    score: rate(skillEvaluationsPassed, skillEvaluations.length),
+    detail:
+      "evaluations passed / evaluations of the executions that carried a skill. A blocked check is " +
+      "not a pass (D-020), and an execution that was never evaluated is left out of both sides — " +
+      "it is 'run but unproven', not a failure.",
+    raw: { evaluated: skillEvaluations.length, passed: skillEvaluationsPassed }
   });
 
   const measuredWeight = dimensions
@@ -501,7 +540,10 @@ function observationFromJournal(executionId: string, entries: readonly JournalEn
     messageDeltaCount: runtimeEvents.filter(entry => entry.category === "message.delta").length,
     messageCompletedCount: runtimeEvents.filter(entry => entry.category === "message.completed").length,
     resumeObserved: startedCount > 1,
-    skillBound: auditFacts.some(entry => entry.category === "skill.bound"),
+    // A skill that was bound but never delivered never reached the runtime: the delivery is a
+    // separate recorded fact, and the two are not the same thing.
+    skillsBound: auditFacts.filter(entry => entry.category === "skill.bound").length,
+    skillsDelivered: auditFacts.filter(entry => entry.category === "skill.delivered").length,
     subAgentObserved: auditFacts.some(entry => entry.category === "subagent.spawned"),
     ...(usage.promptTokens !== undefined ? { promptTokens: usage.promptTokens } : {}),
     ...(usage.completionTokens !== undefined ? { completionTokens: usage.completionTokens } : {}),

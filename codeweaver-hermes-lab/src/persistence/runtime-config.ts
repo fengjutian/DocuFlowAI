@@ -17,6 +17,16 @@ import { dirname, join } from "node:path";
 
 export const RUNTIME_CONFIG_VERSION = 1;
 
+/**
+ * How many recorded executions a runtime needs before its score may pick the work.
+ *
+ * A score computed from one or two runs is a description of those runs, not a ranking of the
+ * runtimes. The number is a product rule rather than an operator knob: the console shows it, so
+ * the operator can see why a runtime did not take part, and there is only one place where it is
+ * written down.
+ */
+export const MIN_SCORED_EXECUTIONS = 3;
+
 export interface RuntimeConfigEntry {
   /** Disabled runtimes stay visible but receive no new work. */
   enabled: boolean;
@@ -26,10 +36,23 @@ export interface RuntimeConfigEntry {
   tags: string[];
 }
 
+/**
+ * How work is picked, apart from the tiers.
+ *
+ * `scoreAware` is off by default and stays off until an operator turns it on: a score computed
+ * from a handful of recorded runs is not a ranking, and letting it choose the runtime would mean
+ * letting the metric grade itself.
+ */
+export interface RuntimeRoutingConfig {
+  scoreAware: boolean;
+}
+
 export interface RuntimeConfigDocument {
   version: number;
   /** The runtime that unnamed work goes to, when one is configured. */
   defaultRuntimeId?: string;
+  /** Routing rules that are not per-runtime. */
+  routing?: RuntimeRoutingConfig;
   runtimes: Record<string, RuntimeConfigEntry>;
 }
 
@@ -110,11 +133,41 @@ export function parseRuntimeConfig(raw: string, path: string): RuntimeConfigDocu
       "invalid_default_runtime"
     );
   }
+  const routing = parseRouting(document["routing"], path);
   return {
     version: RUNTIME_CONFIG_VERSION,
     ...(typeof defaultRuntimeId === "string" ? { defaultRuntimeId } : {}),
+    ...(routing ? { routing } : {}),
     runtimes: entries
   };
+}
+
+/**
+ * Parses the routing rules.
+ *
+ * The section is optional — a configuration written before score-aware routing existed stays
+ * readable — but when it is there it must be complete: a half-written routing section would be
+ * read as "off" for one field and "on" for another, which is not a state anybody chose.
+ */
+function parseRouting(value: unknown, path: string): RuntimeRoutingConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new RuntimeConfigError(
+      `Runtime configuration at ${path} has a 'routing' value that is not an object`,
+      path,
+      "invalid_routing"
+    );
+  }
+  const routing = value as Record<string, unknown>;
+  const scoreAware = routing["scoreAware"];
+  if (typeof scoreAware !== "boolean") {
+    throw new RuntimeConfigError(
+      `Runtime configuration at ${path} has a non-boolean 'routing.scoreAware'`,
+      path,
+      "invalid_routing"
+    );
+  }
+  return { scoreAware };
 }
 
 function parseEntry(value: unknown, runtimeId: string, path: string): RuntimeConfigEntry {

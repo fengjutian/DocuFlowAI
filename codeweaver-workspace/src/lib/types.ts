@@ -23,6 +23,8 @@ export interface RuntimeEntry {
 export interface RuntimeConfig {
   version: number;
   defaultRuntimeId: string | null;
+  /** The routing rules that are not per-runtime. */
+  routing: { scoreAware: boolean; minScoredExecutions: number };
   runtimes: Array<{
     id: string;
     enabled: boolean;

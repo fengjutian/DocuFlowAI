@@ -179,7 +179,7 @@ export function observedCapabilities(
   if (observations.some(item => item.permissionEventCount > 0)) observed.permissionEvents = true;
   if (observations.some(item => item.cancelConfirmedByRuntime)) observed.cancellation = true;
   if (observations.some(item => item.resumeObserved)) observed.sessionResume = true;
-  if (observations.some(item => item.skillBound)) observed.skills = true;
+  if (observations.some(item => item.skillsBound > 0)) observed.skills = true;
   if (observations.some(item => item.subAgentObserved)) observed.subAgents = true;
   return observed;
 }

@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { EmptyState, ErrorNotice } from "@/components/common/EmptyState";
 import { StatusBadge } from "@/components/common/StatusBadge";
@@ -44,6 +45,7 @@ export function RuntimesPage() {
   const [checking, setChecking] = useState<string | undefined>(undefined);
   const [expanded, setExpanded] = useState<string | undefined>(undefined);
   const [updating, setUpdating] = useState<string | undefined>(undefined);
+  const [routingUpdating, setRoutingUpdating] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
 
   // The drafts follow the server's configuration until the operator edits them: a form that keeps
@@ -138,6 +140,30 @@ export function RuntimesPage() {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setUpdating(undefined);
+    }
+  };
+
+  /**
+   * Turns score-aware routing on or off.
+   *
+   * The switch belongs to the operator, so it is written to the server and read back from it: the
+   * console shows what the server stored, never what it hoped the server stored.
+   */
+  const toggleScoreAware = async (enabled: boolean) => {
+    setRoutingUpdating(true);
+    try {
+      await api.setScoreAwareRouting(enabled);
+      await config.refresh();
+      await history.refresh();
+      toast.success(
+        enabled
+          ? "已开启评分选路：同一优先级层内按评分挑运行时"
+          : "已关闭评分选路：按优先级层与原策略挑运行时"
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRoutingUpdating(false);
     }
   };
 
@@ -329,6 +355,75 @@ export function RuntimesPage() {
                           {updating === entry.id ? <Loader2 className="size-4 animate-spin" /> : null}
                           保存
                         </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card className="border-border/70 bg-card/60">
+        <CardHeader>
+          <CardTitle className="text-base">选路策略</CardTitle>
+          <CardDescription>
+            评分默认不参与选路：样本太少时它不是排名，只是几次运行的描述。开启后只在同一优先级层内按评分挑选，
+            记录不足的运行时不参与，分数并列时回到原策略；操作者指定的默认运行时永远优先。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex items-start gap-3">
+            <Switch
+              className="mt-1"
+              checked={config.data?.routing.scoreAware ?? false}
+              disabled={routingUpdating || !config.data}
+              onCheckedChange={checked => void toggleScoreAware(checked)}
+            />
+            <div>
+              <p className="text-sm">评分参与选路</p>
+              <p className="text-xs text-muted-foreground">
+                {!config.data
+                  ? "读取中…"
+                  : config.data.routing.scoreAware
+                    ? `已开启 · 参与门槛：至少 ${config.data.routing.minScoredExecutions} 次执行记录`
+                    : `已关闭 · 开启后的门槛：至少 ${config.data.routing.minScoredExecutions} 次执行记录`}
+              </p>
+            </div>
+          </div>
+
+          {scoreReport && scoreReport.runtimes.length > 0 ? (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>运行时</TableHead>
+                  <TableHead>评分</TableHead>
+                  <TableHead>执行记录</TableHead>
+                  <TableHead>是否参与选路</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {scoreReport.runtimes.map(item => {
+                  const threshold = config.data?.routing.minScoredExecutions ?? 3;
+                  const enough = item.metrics.executions >= threshold;
+                  return (
+                    <TableRow key={item.runtimeId}>
+                      <TableCell className="font-mono text-xs">{item.runtimeId}</TableCell>
+                      <TableCell className="text-xs">
+                        {item.score === null ? (
+                          <span className="text-muted-foreground">未测量</span>
+                        ) : (
+                          item.score
+                        )}
+                      </TableCell>
+                      <TableCell className="text-xs tabular-nums">{item.metrics.executions}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {item.score === null
+                          ? "没有评分，不参与"
+                          : !enough
+                            ? `样本不足 ${threshold} 次，不参与`
+                            : "参与"}
                       </TableCell>
                     </TableRow>
                   );
@@ -585,6 +680,8 @@ function describeAction(action: string): string {
       return "设置默认运行时";
     case "restore":
       return "启动恢复";
+    case "routing":
+      return "切换评分选路";
     default:
       return action;
   }
@@ -600,6 +697,7 @@ function describeChanges(entry: RuntimeConfigAuditEntry): string {
 
 function formatValue(value: unknown): string {
   if (value === null || value === undefined) return "无";
+  if (typeof value === "boolean") return value ? "开" : "关";
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
 }

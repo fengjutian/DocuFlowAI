@@ -4,6 +4,7 @@ import { HermesAdapter } from "../adapters/hermes-adapter.js";
 import { AgentRuntimeRegistry } from "../adapters/runtime-registry.js";
 import { RuntimeScheduler } from "../adapters/runtime-scheduler.js";
 import { RuntimeConfigService } from "../adapters/runtime-config-service.js";
+import { collectRuntimeScores } from "../adapters/runtime-score-report.js";
 import { RuntimeConfigStore } from "../persistence/runtime-config.js";
 import { RuntimeConfigAuditLog } from "../persistence/runtime-config-audit.js";
 import { createApiServer, type ApiDependencies } from "../api/app.js";
@@ -225,8 +226,22 @@ export function createRuntime(config: RuntimeConfig): Runtime {
     // The scheduler reads the registry at call time, so a runtime registered later (Pi is created
     // during `ready()`) is still visible to it. The default runtime is read the same way: the
     // operator can replace it while the server runs.
+    //
+    // The score is read the same way, and only when the operator turned score-aware routing on
+    // (DF-1114). The scheduler keeps a short-lived cache because the score is computed from the
+    // whole journal, and re-reading it on every routing decision would cost more than the routing
+    // itself.
     const scheduler = new RuntimeScheduler(registry, {
-      defaultRuntimeId: () => runtimeConfig.defaultRuntimeId
+      defaultRuntimeId: () => runtimeConfig.defaultRuntimeId,
+      scoreAware: () => runtimeConfig.scoreAware,
+      scores: async () => {
+        const report = await collectRuntimeScores({ registry, journal });
+        return report.runtimes.map(score => ({
+          runtimeId: score.runtimeId,
+          score: score.score,
+          executions: score.metrics.executions
+        }));
+      }
     });
   // The boundary runner is only built when a boundary is configured: a server
   // without one must not pretend that a check ran behind a boundary.

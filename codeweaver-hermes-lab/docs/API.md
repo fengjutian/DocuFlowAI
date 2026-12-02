@@ -10,6 +10,9 @@ authenticates, validates, delegates and maps errors; decisions stay in the servi
 | GET | `/api/v1/runtimes` | registered runtimes (no adapter internals) |
 | GET | `/api/v1/runtimes/{id}` | one runtime plus its health entry |
 | GET | `/api/v1/runtimes/selection` | what the scheduler would pick (`?runtimeType=`, `?skipHealthCheck=`) |
+| GET | `/api/v1/runtimes/scores` | the score report: per-runtime dimensions and the comparison |
+| GET | `/api/v1/runtimes/config` | the persisted configuration, including the routing rules |
+| POST | `/api/v1/runtimes/routing` | `{scoreAware: boolean}` — whether the score may pick the runtime |
 | POST | `/api/v1/runtimes/{id}/health-check` | 200 healthy / 503 unhealthy |
 | POST | `/api/v1/tasks/{taskId}/executions` | `startTask`: snapshots + run, 201 |
 | GET | `/api/v1/executions/{id}` | status, checkpoint, pending approvals, completion gate |
@@ -18,6 +21,7 @@ authenticates, validates, delegates and maps errors; decisions stay in the servi
 | POST | `/api/v1/executions/{id}/changes` | `{patch, commitMessage?, approval?, allowedPaths?}` → apply outcome |
 | POST | `/api/v1/executions/{id}/evaluation` | `{checks: [...]}` → evaluation result |
 | GET | `/api/v1/executions/{id}/trace` | snapshots, change records and evaluations of the execution |
+| GET | `/api/v1/policy-snapshots` | every policy snapshot that was recorded, newest first |
 | POST | `/api/v1/executions/{id}/subagents` | spawn a child execution (501 without a subagent manager) |
 | GET | `/api/v1/executions/{id}/subagents` | children, lineage and root execution |
 | POST | `/api/v1/executions/{id}/cancel` | 202, audited |
@@ -79,6 +83,25 @@ idempotency_not_configured` instead of ignoring the header.
 `evaluationChecks` are the task's acceptance checks. They are declared by the caller, not by the
 model: the runtime may run them, but it may not write them. A task without declared checks has no
 evidence and its completion gate stays closed (D-049).
+
+## Score-aware routing (DF-1114)
+
+`POST /api/v1/runtimes/routing` takes `{scoreAware: boolean}` and writes the switch to the
+persisted configuration; the change is audited like any other configuration change. The answer
+reports what the server stored: `{routing: {scoreAware: boolean}}`. A body that is not a boolean is
+`400 invalid_body`, and a server without a runtime configuration answers `501`.
+
+The switch is **off by default**, and three more conditions have to hold before a score may pick the
+runtime:
+
+- the runtime has at least `MIN_SCORED_EXECUTIONS` (3) recorded executions — a score computed from
+  one or two runs describes those runs, it does not rank the runtimes;
+- the runtime has a score at all — an unmeasured runtime is not a bad one;
+- there is no tie — a tie is not a ranking, so the strategy decides as it did before.
+
+The default runtime still wins over any score: an explicit operator choice beats a number. The tiers
+decide first, so a score never pulls work out of a lower tier. When the scores cannot be read the
+routing falls back to the strategy instead of failing, and the reason is kept on the scheduler.
 
 ## Approvals
 

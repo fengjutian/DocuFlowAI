@@ -447,3 +447,114 @@ test("the audit log keeps every entry and reports a broken line by its number", 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// --- Score-aware routing (DF-1114) ------------------------------------------------------------------
+
+test("score-aware routing is off unless the configuration says otherwise", async () => {
+  const root = await workspace();
+  try {
+    const registry = new AgentRuntimeRegistry();
+    registry.register({ id: "hermes-local", runtimeType: "hermes", adapter: adapter("hermes") });
+    const service = serviceFor(root, registry);
+
+    assert.equal(service.scoreAware, false);
+    assert.deepEqual(service.describe().routing, { scoreAware: false, minScoredExecutions: 3 });
+
+    await service.setScoreAware(true, "console");
+
+    assert.equal(service.scoreAware, true);
+    const stored = await new RuntimeConfigStore(root).load();
+    assert.deepEqual(stored.routing, { scoreAware: true });
+    const history = await service.history();
+    assert.equal(history.length, 1);
+    assert.equal(history[0]!.action, "routing");
+    assert.equal(history[0]!.actor, "console");
+    assert.deepEqual(history[0]!.changes, [{ field: "routing.scoreAware", from: false, to: true }]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the routing switch survives a restart", async () => {
+  const root = await workspace();
+  try {
+    const first = new AgentRuntimeRegistry();
+    first.register({ id: "hermes-local", runtimeType: "hermes", adapter: adapter("hermes") });
+    await serviceFor(root, first).setScoreAware(true, "console");
+
+    const second = new AgentRuntimeRegistry();
+    second.register({ id: "hermes-local", runtimeType: "hermes", adapter: adapter("hermes") });
+    const service = serviceFor(root, second);
+    await service.load();
+
+    assert.equal(service.scoreAware, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("turning the routing switch to what it already is changes nothing", async () => {
+  const root = await workspace();
+  try {
+    const registry = new AgentRuntimeRegistry();
+    registry.register({ id: "hermes-local", runtimeType: "hermes", adapter: adapter("hermes") });
+    const service = serviceFor(root, registry);
+
+    await service.setScoreAware(false, "api");
+
+    assert.equal((await service.history()).length, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a routing section that is not complete is refused", () => {
+  const path = "/tmp/runtimes.json";
+  assert.throws(
+    () => parseRuntimeConfig(JSON.stringify({ version: 1, runtimes: {}, routing: { scoreAware: "yes" } }), path),
+    (error: unknown) => {
+      assert.ok(error instanceof RuntimeConfigError);
+      assert.equal(error.reason, "invalid_routing");
+      return true;
+    }
+  );
+  assert.throws(
+    () => parseRuntimeConfig(JSON.stringify({ version: 1, runtimes: {}, routing: [] }), path),
+    (error: unknown) => {
+      assert.ok(error instanceof RuntimeConfigError);
+      assert.equal(error.reason, "invalid_routing");
+      return true;
+    }
+  );
+  // A configuration written before the routing section existed stays readable.
+  const older = parseRuntimeConfig(JSON.stringify({ version: 1, runtimes: {} }), path);
+  assert.equal(older.routing, undefined);
+});
+
+test("the scheduler reads the routing switch from the configuration", async () => {
+  const root = await workspace();
+  try {
+    const registry = new AgentRuntimeRegistry();
+    registry.register({ id: "hermes-local", runtimeType: "hermes", adapter: adapter("hermes") });
+    registry.register({ id: "pi-local", runtimeType: "native", adapter: adapter("pi") });
+    const service = serviceFor(root, registry);
+
+    const scheduler = new RuntimeScheduler(registry, {
+      strategy: "first_healthy",
+      scoreAware: () => service.scoreAware,
+      scores: async () => [
+        { runtimeId: "hermes-local", score: 10, executions: 20 },
+        { runtimeId: "pi-local", score: 90, executions: 20 }
+      ]
+    });
+
+    // Off: the strategy decides.
+    assert.equal((await scheduler.select()).runtimeId, "hermes-local");
+
+    // On: the score decides, without a restart.
+    await service.setScoreAware(true, "console");
+    assert.equal((await scheduler.select()).runtimeId, "pi-local");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

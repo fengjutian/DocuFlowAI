@@ -147,6 +147,18 @@ export const api = {
     }),
 
   /**
+   * Turns score-aware routing on or off (DF-1114).
+   *
+   * Off by default on the server side; the switch here is the operator's, so the console only
+   * reports what the server stored and sends the change back.
+   */
+  setScoreAwareRouting: (scoreAware: boolean) =>
+    request<{ routing: { scoreAware: boolean } }>("/api/v1/runtimes/routing", {
+      method: "POST",
+      body: { scoreAware, actor: "console" }
+    }),
+
+  /**
    * Starts an execution.
    *
    * `idempotencyKey` names one submission intent: the server answers a repeated key with the

@@ -314,6 +314,18 @@ async function route(
     throw new ApiError(501, "runtime_config_not_configured", "Runtime configuration is not wired into this server");
   }
 
+  // Whether the recorded scores may pick the runtime (DF-1114). Off by default: the switch is
+  // the operator's, and the answer says what the routing is doing right now.
+  if (method === "POST" && matches(segments, ["api", "v1", "runtimes", "routing"])) {
+    const scoreAware = readScoreAware(body);
+    const actor = readActor(body);
+    if (!deps.runtimeConfig) {
+      throw new ApiError(501, "runtime_config_not_configured", "Runtime configuration is not wired into this server");
+    }
+    await deps.runtimeConfig.setScoreAware(scoreAware, actor);
+    return { status: 200, body: { routing: { scoreAware: deps.runtimeConfig.scoreAware } } };
+  }
+
   if (method === "POST" && matches(segments, ["api", "v1", "runtimes", ":id", "disable"])) {
     const id = segments[3]!;
     const actor = readActor(body);
@@ -1459,6 +1471,21 @@ function readDefaultRuntimeId(body: unknown): string | undefined {
     throw new ApiError(400, "invalid_body", "Field 'runtimeId' must be a runtime id or null");
   }
   return runtimeId;
+}
+
+/**
+ * Whether score-aware routing is on.
+ *
+ * The field must be a boolean: a truthy string would be a guess about what the operator meant, and
+ * routing is not the place for a guess.
+ */
+function readScoreAware(body: unknown): boolean {
+  const record = (body ?? {}) as Record<string, unknown>;
+  const scoreAware = record["scoreAware"];
+  if (typeof scoreAware !== "boolean") {
+    throw new ApiError(400, "invalid_body", "Field 'scoreAware' must be a boolean");
+  }
+  return scoreAware;
 }
 
 /**

@@ -3,6 +3,7 @@ import type { AgentRuntimeRegistry } from "./runtime-registry.js";
 import {
   defaultRuntimeConfigEntry,
   emptyRuntimeConfig,
+  MIN_SCORED_EXECUTIONS,
   type RuntimeConfigDocument,
   type RuntimeConfigEntry,
   type RuntimeConfigStore
@@ -49,6 +50,16 @@ export class RuntimeConfigService {
   /** The runtime unnamed work goes to, when one is configured. */
   get defaultRuntimeId(): string | undefined {
     return this.document.defaultRuntimeId;
+  }
+
+  /**
+   * Whether the recorded scores may decide which runtime runs the work.
+   *
+   * Off unless the configuration says otherwise: the switch is an operator decision, and the
+   * scheduler reads it through a getter so a change takes effect without a restart.
+   */
+  get scoreAware(): boolean {
+    return this.document.routing?.scoreAware ?? false;
   }
 
   /** The configuration as it is stored. */
@@ -205,10 +216,40 @@ export class RuntimeConfigService {
     return this.audit.list(limit);
   }
 
+  /**
+   * Turns score-aware routing on or off (DF-1114).
+   *
+   * It is a configuration change like any other, so it is written to disk and recorded in the
+   * audit log: "why did the work go there" is only answerable if the rule that sent it is on
+   * record.
+   */
+  async setScoreAware(enabled: boolean, actor = "api"): Promise<void> {
+    const previous = this.scoreAware;
+    if (previous === enabled) return;
+    this.document = {
+      ...this.document,
+      routing: { scoreAware: enabled }
+    };
+    await this.store.save(this.document);
+    await this.audit.append(
+      newRuntimeConfigAuditEntry({
+        actor,
+        action: "routing",
+        runtimeId: "*",
+        recordedAt: this.now().toISOString(),
+        changes: [{ field: "routing.scoreAware", from: previous, to: enabled }],
+        note: enabled
+          ? "score-aware routing enabled: the recorded score may pick the runtime"
+          : "score-aware routing disabled: the tiers and the strategy pick the runtime"
+      })
+    );
+  }
+
   /** The configuration as the API reports it: the stored document plus the live state. */
   describe(): {
     version: number;
     defaultRuntimeId: string | undefined;
+    routing: { scoreAware: boolean; minScoredExecutions: number };
     runtimes: Array<{
       id: string;
       enabled: boolean;
@@ -220,6 +261,7 @@ export class RuntimeConfigService {
     return {
       version: this.document.version,
       defaultRuntimeId: this.document.defaultRuntimeId,
+      routing: { scoreAware: this.scoreAware, minScoredExecutions: MIN_SCORED_EXECUTIONS },
       runtimes: this.registry.list().map(registration => ({
         id: registration.id,
         enabled: registration.enabled !== false,

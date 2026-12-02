@@ -1731,3 +1731,34 @@ shape rather than the current implementation, and point here. The V1.0.0 scope d
 tables" from what a release has to contain, and says what would bring it back.
 
 
+## D-080: The score may pick the runtime, but only behind gates the operator can see
+Status: accepted
+
+The runtime score was built to compare runtimes on what they actually did. It was also, for a long
+time, only a number on a dashboard: the scheduler chose by tier and strategy and never looked at
+it. Now the score can decide. This is what it takes for that to be safe, and why the switch is off
+until an operator turns it on.
+
+**The gates.** Score-aware routing is a persisted configuration flag and defaults to off. When it
+is on, the score may pick the runtime only if all of the following hold: the runtime has at least
+MIN_SCORED_EXECUTIONS (3) recorded executions; it has a score at all (an unmeasured runtime is
+not a bad runtime, it is an unmeasured one); and there is no tie (a tie is not a ranking). The
+priority tier is decided first, so the score only ever chooses inside the highest tier. The
+runtime the operator made the default still wins outright: an explicit choice beats a number. A
+score that cannot be read does not fail the routing — the scheduler falls back to the strategy and
+keeps the reason, because a measurement that cannot be taken is not a reason to stop working.
+
+**Why the gate on the sample size.** The score is computed from the same executions the metric
+describes. With one or two recorded runs it is a description of those runs, not a ranking of the
+runtimes, and a routing rule built on it would be the metric grading itself. The threshold is a
+product rule rather than an operator knob, and it is written in exactly one place so the console
+can show it instead of guessing it.
+
+**The skill dimensions.** Binding a skill and delivering it are two recorded facts
+(\skill.bound\ and \skill.delivered\), and the delivery dimension divides the skills that
+reached the prompt by the skills that were bound — a skill that never reached the runtime is a
+delivery that did not happen. The outcome dimension looks only at the executions that carried a
+skill and were evaluated, and a blocked check is not a pass (D-020). Both dimensions carry 0.05
+each and stay unmeasured until there is evidence, so a runtime that never carried a skill is not
+pushed down by them.
+
