@@ -53,6 +53,18 @@ function serviceFor(root: string, registry: AgentRuntimeRegistry): RuntimeConfig
 
 // --- The file on disk ------------------------------------------------------------------------------
 
+test("runtime configuration accepts JSONC and diagnoses errors in the original text", () => {
+  const path = "runtime-config.json";
+  assert.deepEqual(
+    parseRuntimeConfig('{\n  // Operator note\n  "version": 1,\n  "runtimes": {},\n}', path),
+    { version: 1, runtimes: {} }
+  );
+  assert.throws(
+    () => parseRuntimeConfig('{\r\n  // Operator note\r\n  "version": @\r\n}', path),
+    { name: "RuntimeConfigError", reason: "invalid_json", message: /line 3, column 14/ }
+  );
+});
+
 test("a missing configuration is an empty configuration, not an error", async () => {
   const root = await workspace();
   try {

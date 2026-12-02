@@ -8,6 +8,24 @@
 
 - 参数签名提示；Semantic Tokens；Inlay Hints；CodeLens。
 - 补全 snippet/占位符跳转/resolve。
+
+### VS Code 源码迁移
+
+原样搬运 VS Code 分段前缀树及依赖，验收覆盖精确查找、父级和子级匹配、逐段区分同名前缀及子树删除。后续可用于目录级规则索引。
+
+模糊搜索先原样迁入 VS Code `scoreFuzzy` 算法及两个直接使用的字符判断函数。验收覆盖评分、命中位置、连续匹配限制及 Windows 路径分隔符。快速打开 UI 接入单独验收。
+
+运行时配置接入原版 VS Code JSONC 解析器。验收覆盖注释、尾逗号、原文错误位置及现有配置字段校验。
+
+补全接入验收：LSP `insertTextFormat: 2` 的补全通过原版解析器展开，按一次编辑事务替换当前补全前缀，选中第一个占位符或定位到 `$0`；解析失败时保留缓冲区并在状态栏说明。连续 Tab 导航另行验收。
+
+原样搬运阶段先将 `snippetParser.ts`、唯一直接依赖 `charCode.ts` 和上游 `LICENSE.txt` 放入编辑器仓库的 `vendor/vscode-snippet/`。保留上游相对路径与源码内容。验收包含源文件哈希一致、独立 TypeScript 编译和运行 smoke test，编辑器补全接入单独验收。
+
+完整的十项候选模块、上游源码入口及建议顺序见 [VS Code 源码借鉴与迁移清单](VSCODE_SOURCE_MIGRATION.md)。
+
+下一步实现基础 snippet 展开：识别 `$1`、`${1}`、`${1:默认文本}` 和 `$0`，保留占位符的 UTF-8 字节范围，供补全接入和导航使用。验收覆盖转义、Unicode、相同编号的占位符以及不支持的语法。
+
+首批迁移 `vscode-main/src/vs/editor/contrib/snippet/browser/snippetParser.ts` 中可独立运行的 snippet 扫描逻辑，逐段移植至 Rust，保留上游版权和 MIT 声明。使用上游 token 分类和扫描顺序，并覆盖 UTF-8 边界。完整 snippet 展开、占位符导航与 LSP 能力声明分别验收，扫描器通过测试不代表已支持完整 snippet。
 - 实时诊断波浪线、行内诊断和快速修复入口。
 - 括号匹配、括号着色、缩进参考线。
 - 自动缩进、智能 Enter、括号与引号自动闭合。
@@ -52,6 +70,20 @@
 - 计划：其余条目。
 
 ## 6. 验收记录
+
+- VS Code 分段前缀树已原样搬运至 `editor/vendor/vscode-prefix-tree/`。五份 TypeScript 文件和 MIT 许可证通过 SHA-256 核对。TypeScript 严格编译和 Node 测试通过，覆盖精确查找、父子匹配、相邻路径区分和子树删除。待接入目录级规则索引。
+
+- VS Code `scoreFuzzy` 函数及直接使用的辅助实现已提取至 `editor/vendor/vscode-fuzzy/`，保留原函数体、源码出处与 MIT 许可证。独立 TypeScript 严格编译和 Node 测试通过，覆盖 CamelCase 命中位置、连续匹配限制、路径分隔符和无匹配结果。快速打开与命令面板尚未调用该实现。
+
+- 运行时配置已接入 VS Code `json.ts`。上游源文件 SHA-256 一致。独立生成 ES2022 模块和声明，运行时工程构建通过，配置与服务端相关测试 32 项通过。读取接受注释和尾逗号，语法错误报告原文件行列。通过控制台更新配置时，原有写入逻辑会重新生成普通 JSON。
+
+- 原版 VS Code snippet 解析器已接入补全确认。支持 LSP `insertText` 和 `textEdit`，解析结果一次写入缓冲区并选中首个占位符。将本机测试程序复制到 `%LOCALAPPDATA%` 后，补全测试 5 项全通过，覆盖真实 Node 解析、Unicode 选区及一次撤销。需要 PATH 上的 Node.js 和启动子进程的权限。窗口级 LSP 验收和连续 Tab 跳转待完成。
+
+- VS Code snippet 原版解析器、`charCode.ts` 和许可证已复制到 `editor/vendor/vscode-snippet/`。三份文件的 SHA-256 与本地 `vscode-main` 一致。独立严格模式 TypeScript 编译通过，Node smoke test 覆盖选项占位符、同编号镜像和 `$0`。编辑器补全尚未调用该实现。
+
+- 基础 snippet 展开器已通过 `editor-core` 单元测试（27 项全通过），覆盖默认文本、同编号占位符、转义、Unicode 字节范围和不支持的语法。补全接入、导航及真实 LSP 验收仍待完成。
+
+- VS Code snippet 扫描器已移植到 `editor/crates/editor-core/src/snippet.rs`，许可证随 crate 保留。`cargo test -p codeweaver-editor-core` 通过 26 项测试，新增测试覆盖标点、整数、变量名、混合 Unicode 文本及 EOF 的 UTF-8 字节范围。补全入口尚未接入，完整 snippet 能力仍待验收。
 
 - 2026-12-02 搜索、Explorer 与布局：编辑器 workspace 全量测试通过，平台 crate 875 项，workspace crate 74 项。覆盖逐项替换确认与变化跳过、路径包含和排除、忽略规则、复制与移动保护、外部目录刷新、分栏尺寸和布局恢复。全屏快捷键另通过专项测试，真实窗口验收待统一回归。
 

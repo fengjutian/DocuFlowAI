@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { getNodeValue, parseTree, type ParseError } from "../vendor/vscode-json/json.js";
 
 /**
  * The persisted runtime configuration (V0.3.0 / DF-0301).
@@ -88,16 +89,19 @@ export function defaultRuntimeConfigEntry(): RuntimeConfigEntry {
  * service both go through it, so a file that the store writes is a file the store can read.
  */
 export function parseRuntimeConfig(raw: string, path: string): RuntimeConfigDocument {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error) {
+  const errors: ParseError[] = [];
+  const tree = parseTree(raw, errors, { allowTrailingComma: true });
+  const error = errors[0];
+  if (error) {
+    const lines = raw.slice(0, error.offset).split(/\r\n|\r|\n/);
+    const column = (lines.at(-1)?.length ?? 0) + 1;
     throw new RuntimeConfigError(
-      `Runtime configuration at ${path} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      `Runtime configuration at ${path} is not valid JSONC (line ${lines.length}, column ${column}, parser code ${error.error})`,
       path,
       "invalid_json"
     );
   }
+  const parsed: unknown = tree && getNodeValue(tree);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new RuntimeConfigError(
       `Runtime configuration at ${path} must be a JSON object`,
@@ -121,10 +125,9 @@ export function parseRuntimeConfig(raw: string, path: string): RuntimeConfigDocu
       "invalid_runtimes"
     );
   }
-  const entries: Record<string, RuntimeConfigEntry> = {};
-  for (const [runtimeId, value] of Object.entries(runtimes as Record<string, unknown>)) {
-    entries[runtimeId] = parseEntry(value, runtimeId, path);
-  }
+  const entries = Object.fromEntries(
+    Object.entries(runtimes).map(([runtimeId, value]) => [runtimeId, parseEntry(value, runtimeId, path)])
+  );
   const defaultRuntimeId = document["defaultRuntimeId"];
   if (defaultRuntimeId !== undefined && (typeof defaultRuntimeId !== "string" || defaultRuntimeId.trim() === "")) {
     throw new RuntimeConfigError(
