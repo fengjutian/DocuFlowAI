@@ -10,6 +10,7 @@ import type {
   ExecutionSummaryRecord,
   ExecutionTrace,
   PendingApproval,
+  PolicySnapshot,
   ResumeResponse,
   RetryResponse,
   RuntimeEntry,
@@ -188,6 +189,15 @@ export const api = {
    */
   listPendingApprovals: () =>
     request<{ approvals: PendingApproval[]; warnings?: string[] }>("/api/v1/approvals"),
+
+  /**
+   * Every policy snapshot that was recorded, newest first.
+   *
+   * A snapshot says what one execution was allowed to do. The trace answers that for a single
+   * execution; this answers it for everything the server has handed out.
+   */
+  listPolicySnapshots: () =>
+    request<{ policySnapshots: PolicySnapshot[] }>("/api/v1/policy-snapshots"),
 
   decideApproval: (
     executionId: string,

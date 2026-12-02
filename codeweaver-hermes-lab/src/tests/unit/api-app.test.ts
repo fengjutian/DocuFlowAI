@@ -157,6 +157,22 @@ async function harness(options: {
     },
     async completionGate() {
       return { allowed: false, reason: "not evaluated yet" };
+    },
+    async listPolicySnapshots() {
+      return [
+        {
+          id: "pol-1",
+          projectId: "proj-1",
+          taskId: "task-1",
+          executionId: "exec-1",
+          policyVersion: "1.0.0",
+          grantedCapabilities: ["read_file", "modify_worktree"],
+          deniedCapabilities: ["access_production_data"],
+          allowedPaths: ["/tmp/wt-1"],
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-11-09T00:00:00.000Z"
+        }
+      ];
     }
   } as unknown as TaskExecutionService;
 
@@ -561,8 +577,33 @@ test("lists the pending approvals of every live execution in one place", async (
   }
 });
 
-test("a runtime that cannot be asked is a warning, not an empty inbox", async () => {
-  const app = await harness({ pendingReadFails: true });
+test("lists the policy snapshots: what each execution was allowed to do", async () => {
+  const app = await harness();
+  try {
+    const listed = await fetch(`${app.url}/api/v1/policy-snapshots`);
+    const body = await listed.json() as {
+      policySnapshots: Array<{
+        id: string;
+        executionId: string;
+        grantedCapabilities: string[];
+        deniedCapabilities: string[];
+        allowedPaths: string[];
+        expiresAt: string;
+      }>;
+    };
+
+    assert.equal(listed.status, 200);
+    assert.equal(body.policySnapshots.length, 1);
+    assert.equal(body.policySnapshots[0]!.executionId, "exec-1");
+    assert.deepEqual(body.policySnapshots[0]!.grantedCapabilities, ["read_file", "modify_worktree"]);
+    assert.deepEqual(body.policySnapshots[0]!.deniedCapabilities, ["access_production_data"]);
+    assert.deepEqual(body.policySnapshots[0]!.allowedPaths, ["/tmp/wt-1"]);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a runtime that cannot be asked is a warning, not an empty inbox", async () => {  const app = await harness({ pendingReadFails: true });
   try {
     await fetch(`${app.url}/api/v1/tasks/task-1/executions`, {
       method: "POST",

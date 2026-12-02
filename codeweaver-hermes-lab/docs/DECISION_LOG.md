@@ -1678,3 +1678,56 @@ have to allow exactly one endpoint. That is the next layer, and until it exists 
 the agent process itself is invisible.
 
 
+## D-079: The journal is the record; the tables and the queue wait for a reason to exist
+Status: accepted
+
+Design 11 names nine tables and design 17 names a MySQL, a Task Queue and an independent Agent
+Worker. None of them was built: the runtime keeps one append-only journal file per execution plus
+immutable snapshot files, and the Pi runtime runs inside the API process. The deviation was never
+written down, so it read like an oversight. It was a decision, and this is it.
+
+**What the record is.** The journal is the system of record. One JSONL file per execution, opened in
+append mode, never rewritten: a correction is a new entry, not an edit. The event envelope is the
+one design 13 specifies, the live stream replays it, and a restart resumes from `since`. The
+snapshots around it — context, policy, prompt, change, evaluation — are immutable files created with
+`wx`, one fact per file, so updating one would erase the state an execution ran against (design 9.5
+and 15 both forbid that). Nothing about the durability promise depends on a database.
+
+**Why not the tables.** The nine tables exist to make the same facts queryable across projects and
+across users. Today the product is one project, one operator, one loopback server, and every
+question it actually asks is either "one execution" (the trace) or "everything" (a journal scan). A
+database would put a second source of truth next to the journal — two things that can disagree
+about what happened — to answer questions this scale does not ask. The durability requirement was
+never "query it with SQL"; it was "the record survives a crash and can be replayed", and the
+journal does that with fewer parts and fewer ways to be wrong. The console reads the server's
+records either way: it never rebuilds a chain from the event stream.
+
+**Why not the queue and the worker.** A Task Queue means work that outlives the process that
+accepted it; an independent Agent Worker means the runtime is a separate process with its own
+lifecycle. What the product promises today is narrower, and the recovery engine keeps it: after a
+crash the execution is not lost, it is rebuilt from its checkpoint and the journal, on the runtime
+that actually ran it. That is a rebuild, not a resume — and design 5.1 says so in the same words
+("由 Recovery Engine 创建新的执行实例并注入 Checkpoint"). A queue becomes necessary the moment a
+task has to survive the API process dying *and keep running*, which is a different promise from
+"it can be rebuilt".
+
+**The trigger.** Two things would change this answer, and both are product decisions rather than
+technical accidents. The first is multi-tenant and enterprise work (design 16.4): cross-project
+queries, per-user approval authority and per-tenant keys are exactly the questions the tables
+answer, and until then the journal answers them badly. The second is work that must outlive the
+server: long-running tasks, or a fleet of workers. When either arrives, the database becomes the
+system of record and the journal becomes the audit tail it is written from — the opposite of
+"migrate the journal into the tables later", which is why it is written down now.
+
+**What this does not change.** The invariants stay exactly as they were: append-only, replayable,
+auditable, snapshots immutable, one semantic change one transaction. The HTTP surface does not
+change, and no console page has to be rewritten — they read the server's records, and the server
+still owns them. The V1.0.0 plan keeps its SBOM, license, signing and publish-channel work: the
+material for the SBOM is the dependency manifest, which now exists and is checked by CI
+(`scripts/check-third-party.py`).
+
+**What it changes.** Design 11 and design 17 now say in their own text that they describe a target
+shape rather than the current implementation, and point here. The V1.0.0 scope drops "the nine
+tables" from what a release has to contain, and says what would bring it back.
+
+

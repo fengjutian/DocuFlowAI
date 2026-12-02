@@ -12,6 +12,7 @@ import { RuntimesPage } from "@/pages/RuntimesPage";
 import { ExecutionsPage } from "@/pages/ExecutionsPage";
 import { ExecutionDetailPage } from "@/pages/ExecutionDetailPage";
 import { ApprovalsPage } from "@/pages/ApprovalsPage";
+import { PolicyPage } from "@/pages/PolicyPage";
 import { SkillsPage } from "@/pages/SkillsPage";
 import { SubagentsPage } from "@/pages/SubagentsPage";
 import { UsagePage } from "@/pages/UsagePage";
@@ -36,6 +37,7 @@ export default function App() {
             <Route path="/executions" element={<ExecutionsPage onNewTask={() => setNewTaskOpen(true)} />} />
             <Route path="/executions/:executionId" element={<ExecutionDetailPage />} />
             <Route path="/approvals" element={<ApprovalsPage />} />
+            <Route path="/policy" element={<PolicyPage />} />
             <Route path="/skills" element={<SkillsPage />} />
             <Route path="/subagents" element={<SubagentsPage />} />
             <Route path="/usage" element={<UsagePage />} />

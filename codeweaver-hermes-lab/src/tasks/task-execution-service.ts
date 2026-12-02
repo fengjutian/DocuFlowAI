@@ -509,6 +509,16 @@ export class TaskExecutionService {
     return this.options.traceability.byCommit(commitSha);
   }
 
+  /**
+   * Every policy snapshot that was recorded, newest first.
+   *
+   * This is what an execution was allowed to do — the grants, the denials, the paths and the
+   * expiry. It is the record behind "all sensitive operations go through the Policy Engine".
+   */
+  async listPolicySnapshots() {
+    return this.options.traceability.listPolicySnapshots();
+  }
+
   private async resolveContext(executionId: string, knownId?: string): Promise<ContextSnapshotRecord> {
     if (knownId) {
       const found = await this.options.stores.contextSnapshots.get(knownId);

@@ -212,6 +212,25 @@ export interface PendingApproval extends RuntimePermissionRequest {
 }
 
 /**
+ * What one execution was allowed to do.
+ *
+ * The snapshot is written before the execution starts: the grants, the refusals, the paths it may
+ * write and the moment the grant expires.
+ */
+export interface PolicySnapshot {
+  id: string;
+  projectId: string;
+  taskId: string;
+  executionId: string;
+  policyVersion: string;
+  grantedCapabilities: string[];
+  deniedCapabilities: string[];
+  allowedPaths: string[];
+  expiresAt: string;
+  createdAt: string;
+}
+
+/**
  * One execution as the server's journal knows it.
  *
  * The live stream cannot tell the console about executions that ran while the console was not

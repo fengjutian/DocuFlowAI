@@ -594,6 +594,17 @@ async function route(
   }
 
   /**
+   * Every policy snapshot that was recorded, newest first.
+   *
+   * The per-execution trace already carries the snapshot of one run; this lists all of them, which
+   * is the question "what has been handed out, and until when" — the one an auditor asks first.
+   */
+  if (method === "GET" && matches(segments, ["api", "v1", "policy-snapshots"])) {
+    const snapshots = await deps.taskService.listPolicySnapshots();
+    return { status: 200, body: { policySnapshots: snapshots } };
+  }
+
+  /**
    * Every permission request that is waiting for an answer, across all live executions.
    *
    * The per-execution endpoint answers for one execution; this one is the inbox: an approval that

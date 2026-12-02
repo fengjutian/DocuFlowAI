@@ -10,6 +10,7 @@ import {
   Puzzle,
   Server,
   Settings,
+  ShieldCheck,
   Waypoints
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -25,6 +26,7 @@ const NAV_ITEMS = [
   { to: "/runtimes", label: "Runtime 管理", icon: Server, end: false },
   { to: "/executions", label: "执行与事件", icon: Activity, end: false },
   { to: "/approvals", label: "审批中心", icon: KeyRound, end: false },
+  { to: "/policy", label: "策略快照", icon: ShieldCheck, end: false },
   { to: "/subagents", label: "子代理委派", icon: GitBranch, end: false },
   { to: "/skills", label: "技能管理", icon: Puzzle, end: false },
   { to: "/usage", label: "用量统计", icon: Gauge, end: false },

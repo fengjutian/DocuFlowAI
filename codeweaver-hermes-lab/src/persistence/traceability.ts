@@ -241,6 +241,20 @@ export class TraceabilityQuery {
     };
   }
 
+  /**
+   * Every policy snapshot that was recorded, newest first.
+   *
+   * A policy snapshot says what an execution was allowed to do. Per execution it is reachable
+   * through the trace; as a list it answers a different question — "what has this project handed
+   * out, and when did it expire" — which is the question an auditor asks first.
+   */
+  async listPolicySnapshots(): Promise<PolicySnapshotRecord[]> {
+    const policies = await this.stores.policySnapshots.list();
+    return policies.sort(
+      (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)
+    );
+  }
+
   /** Design 15: "从 Git Commit 反查对应 Agent Run". */
   async byCommit(commitSha: string): Promise<CommitTrace | undefined> {
     const wanted = commitSha.toLowerCase();
