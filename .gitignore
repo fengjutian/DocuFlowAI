@@ -15,3 +15,5 @@ __pycache__/
 
 # Preserved pre-rename runtime data, reports and dependency/build caches.
 /codeweaver-legacy-runtime-data/
+# The editor lives in its own repository now (https://github.com/fengjutian/WorkEdit.git).
+/editor/
