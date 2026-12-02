@@ -71,5 +71,14 @@ V0.11.0 先做产品化收口，不继续横向增加协议能力。本期第一
 - `codeweaver-platform` 当前为 839 项全部通过，0 失败。
 - DF-1102 同步更新默认字号、行高、工作区像素字号换算与布局规格测试。
 
+DF-1107 / DF-1108（运行时与控制台）：
+
+- `codeweaver-hermes-lab`：`npm run typecheck` 0 错误；`npm test` 723 项，722 通过、0 失败、1 项跳过（跳过项是仓库原有的）。
+- 新增 `src/tests/unit/idempotency.test.ts` 13 项：同键两次只跑一次并答回同一次执行；同键不同请求 409 冲突；不带键每次都新建；键放在请求体里同样有效；空键 400；服务端没接幂等服务时 501 而非忽略；并发同键只产生一次执行；重启后同一个键仍是同一次执行；同一个键在另一个任务上是另一次请求；索引读不出来是错误而不是空索引；指纹与键序无关；过期记录会被清掉；冲突报成冲突而不是 500。
+- 新增 `src/persistence/idempotency-store.ts`（落盘索引 `<dataDir>/idempotency.json`，原子写、严格读、24 小时 TTL）与 `src/tasks/idempotency.ts`（起一次还是重放一次的决定在这里，不在 HTTP 层）。
+- `src/api/app.ts`：`POST /api/v1/tasks/{taskId}/executions` 支持 `Idempotency-Key` 头（也接受请求体 `idempotencyKey`）；CORS 允许头加上 `Idempotency-Key`。
+- `codeweaver-workspace`：`npx tsc --noEmit` 0 错误；`npx vite build` 成功。新建执行对话框按「提交意图」发键：内容变则换键、失败重试沿用旧键、成功即结束这次意图；服务端答 `idempotentReplay` 时界面明说「之前已经启动过，没有新建」。
+- 顺手修了两处文档漂移：控制台 README 说「`POST /api/v1/runtimes/{id}/disable` 服务端尚未实现」——服务端早就实现了（`src/api/app.ts`），README 与「执行列表来自事件流」的旧说法一并更正。
+
 尚未运行窗口级脚本；按仓库约定留到统一回归。
 
