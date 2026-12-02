@@ -337,6 +337,11 @@ pub struct NativeApplication {
     /// The rows are what the extension last put in the view: they stay until
     /// the extension puts others there, or until the host is started again.
     extension_view_items: std::collections::HashMap<String, Vec<extension_host::ViewItem>>,
+    /// The buttons the extensions put in the title bars of their views.
+    ///
+    /// A button is a way into a command of the extension: it is drawn on the
+    /// right of the title of the view, and pressing it runs the command.
+    extension_menu_buttons: Vec<extension_host::MenuButton>,
     /// The box that asks for the folder of the extension to install.
     ///
     /// The path is a text, so the box is the one that asks for a name.
@@ -878,6 +883,7 @@ impl NativeApplication {
             extension_commands: Vec::new(),
             extension_views: Vec::new(),
             extension_view_items: std::collections::HashMap::new(),
+            extension_menu_buttons: Vec::new(),
             extension_box: None,
             extension_pick_box: None,
             add_folder_box: None,
@@ -2037,6 +2043,40 @@ impl NativeApplication {
             self.status = Some(format!("扩展的视图没有装上：{refusal}"));
             self.note(refusal);
         }
+        self.refresh_extension_menu_buttons();
+    }
+
+    /// Puts the buttons of the extensions into the title bars of their views.
+    ///
+    /// A button is a way into a command of the extension. A button that was
+    /// refused is **said out loud**: a button that is not there is a command
+    /// the person cannot get to.
+    fn refresh_extension_menu_buttons(&mut self) {
+        let buttons = extension_host::menu_buttons_of(&self.extensions);
+        self.extension_menu_buttons = buttons.buttons;
+        if let Some(refusal) = buttons.refusals.first() {
+            self.status = Some(format!("扩展的菜单项没有装上：{refusal}"));
+            self.note(refusal);
+        }
+    }
+
+    /// The buttons of the title bar of the side bar.
+    ///
+    /// They are the buttons the extension put in the title bar of the view
+    /// that is on screen. The sections of the editor have none: an extension
+    /// does not put buttons on them yet.
+    fn the_actions_of_the_title_bar(&self) -> Vec<sidebar::TitleAction> {
+        let Section::View { id, .. } = &self.sidebar.section else {
+            return Vec::new();
+        };
+        self.extension_menu_buttons
+            .iter()
+            .filter(|button| &button.view == id)
+            .map(|button| sidebar::TitleAction {
+                title: button.title.clone(),
+                command: button.command.clone(),
+            })
+            .collect()
     }
 
     /// The sections of the side bar: the editor's own, and the views the
@@ -3023,9 +3063,36 @@ impl NativeApplication {
         }
     }
 
-    /// Does what the row of the side bar that was clicked says.
-    fn press_side_bar(&mut self, point: Point, panel: Rect) {
-        let rows = self.sidebar_rows(panel);
+    /// Does what was clicked in the side bar.
+    ///
+    /// The buttons of the title bar are checked **first**: a click on a button
+    /// is not a click on a row.
+    fn press_side_bar(&mut self, point: Point, sidebar: Rect, content: Rect) {
+        let actions = self.the_actions_of_the_title_bar();
+        let buttons = {
+            let Some(renderer) = self.renderer.as_mut() else {
+                return;
+            };
+            let mut measurer = RendererMeasurer::new(renderer, TextFamily::SansSerif);
+            sidebar::title_buttons(sidebar, &actions, &mut measurer)
+        };
+        self.press_the_side_bar(point, content, &buttons);
+    }
+
+    /// Does what was clicked in the side bar, with the buttons of the title
+    /// bar already worked out.
+    fn press_the_side_bar(
+        &mut self,
+        point: Point,
+        content: Rect,
+        buttons: &[sidebar::TitleButton],
+    ) {
+        if let Some(button) = sidebar::hit_button(buttons, point) {
+            let command = button.command.clone();
+            self.run_the_command_of_the_side_bar(&command);
+            return;
+        }
+        let rows = self.sidebar_rows(content);
         let Some(row) = sidebar::hit(&rows, point) else {
             return;
         };
@@ -3051,7 +3118,7 @@ impl NativeApplication {
             }
             SideBarAction::RunCommand(id) => {
                 let id = id.clone();
-                self.run_the_command_of_a_row(&id);
+                self.run_the_command_of_the_side_bar(&id);
             }
             SideBarAction::NoCommand => {
                 // A row that has no command says so: a row that is pressed and
@@ -3061,11 +3128,11 @@ impl NativeApplication {
         }
     }
 
-    /// Runs the command of a row of a view.
+    /// Runs the command of a row or of a button of the side bar.
     ///
-    /// The command of a row is the command of the editor: it may belong to an
-    /// extension, and then the host runs it.
-    fn run_the_command_of_a_row(&mut self, id: &str) {
+    /// The command of the side bar is the command of the editor: it may belong
+    /// to an extension, and then the host runs it.
+    fn run_the_command_of_the_side_bar(&mut self, id: &str) {
         if self.commands.get(id).is_none() {
             self.status = Some(format!("没有这条命令：{id}"));
             self.note(&format!("没有这条命令：{id}"));
@@ -4067,7 +4134,7 @@ impl NativeApplication {
             }
         }
         if layout.sidebar.size.width > 0.0 && layout.sidebar.contains(cursor) {
-            self.press_side_bar(cursor, layout.sidebar_content());
+            self.press_side_bar(cursor, layout.sidebar, layout.sidebar_content());
             return;
         }
         // The panel of the debugger is at the bottom of the window: a click
@@ -9551,6 +9618,9 @@ impl ApplicationHandler for NativeApplication {
                 // The title of the side bar is worked out before the renderer
                 // is borrowed, like the rows are.
                 let sidebar_title = self.sidebar_title();
+                // The buttons of the title bar are worked out before the
+                // renderer is borrowed, like the rows are.
+                let sidebar_actions = self.the_actions_of_the_title_bar();
                 // The title of the window says which file is on screen: two
                 // editors open on the same machine are told apart by it.
                 let title = self.window_title();
@@ -9597,6 +9667,7 @@ impl ApplicationHandler for NativeApplication {
                         sidebar: self.sidebar.clone(),
                         sidebar_title,
                         sidebar_rows: &sidebar_rows,
+                        sidebar_actions: &sidebar_actions,
                         badges,
                         extension_views: &extension_views,
                         find: self.find.as_ref(),
@@ -9769,6 +9840,11 @@ struct Chrome<'a> {
     sidebar_title: String,
     /// The rows of that section.
     sidebar_rows: &'a [SideBarRow],
+    /// The buttons of the title bar of that section.
+    ///
+    /// They are the buttons the extensions put there; the sections of the
+    /// editor have none.
+    sidebar_actions: &'a [sidebar::TitleAction],
     /// The numbers that are drawn on the activities.
     badges: Badges,
     /// The views the extensions added, as sections of the side bar.
@@ -10323,11 +10399,19 @@ fn build_scene(
     );
     activity_bar::draw(&mut scene, viewport, layout.activity_bar, &bar.items);
     if chrome.sidebar.is_open() {
+        // The buttons of the title bar are laid out here: the measurer of the
+        // text is the one of the panel.
+        let buttons = sidebar::title_buttons(
+            layout.sidebar,
+            chrome.sidebar_actions,
+            &mut ui_measurer,
+        );
         sidebar::draw(
             &mut scene,
             viewport,
             layout.sidebar,
             &chrome.sidebar_title,
+            &buttons,
             chrome.sidebar_rows,
             &mut ui_measurer,
         );
@@ -17571,9 +17655,10 @@ mod tests {
         .expect("the rows are put in the view");
         app.sidebar.section = the_section_of_the_view();
 
-        app.press_side_bar(
+        app.press_the_side_bar(
             Point { x: 10.0, y: 10.0 },
             Rect::new(0.0, 0.0, 220.0, 600.0),
+            &[],
         );
         let status = app.status.clone().expect("the editor says something");
         assert!(status.contains("没有命令"), "got {status}");
@@ -17592,9 +17677,10 @@ mod tests {
         .expect("the rows are put in the view");
         app.sidebar.section = the_section_of_the_view();
 
-        app.press_side_bar(
+        app.press_the_side_bar(
             Point { x: 10.0, y: 10.0 },
             Rect::new(0.0, 0.0, 220.0, 600.0),
+            &[],
         );
         // The command is the one of the extension: there is no host here, so
         // the editor says that it cannot run it — and it says **which**
@@ -17616,9 +17702,10 @@ mod tests {
         .expect("the rows are put in the view");
         app.sidebar.section = the_section_of_the_view();
 
-        app.press_side_bar(
+        app.press_the_side_bar(
             Point { x: 10.0, y: 10.0 },
             Rect::new(0.0, 0.0, 220.0, 600.0),
+            &[],
         );
         let status = app.status.clone().expect("the editor says something");
         assert!(status.contains("没有这条命令"), "got {status}");
@@ -17700,6 +17787,136 @@ mod tests {
         assert!(
             said.contains("扩展 one 加载好了"),
             "the host was asked to load the extension of the view: {said}"
+        );
+    }
+
+    // ---- DF-1007: the extension puts a button in the title bar of its view.
+
+    /// A project with one extension that brings a view of its own and a
+    /// button in the title bar of that view.
+    fn a_project_with_an_extension_that_has_a_button(name: &str) -> PathBuf {
+        let directory = scratch_dir(name);
+        let extension = extensions::project_folder(&directory).join("one");
+        fs::create_dir_all(&extension).expect("the folder is made");
+        fs::write(
+            extension.join("extension.json"),
+            r#"{ "name": "one", "displayName": "One", "version": "1.0.0",
+                 "engines": { "codeweaver": ">=0.10.0" }, "main": "./main.js",
+                 "contributes": {
+                    "commands": [ { "command": "one.go", "title": "跑 One" } ],
+                    "views": { "sidebar": [
+                        { "id": "one.panel", "name": "我的面板" }
+                    ] },
+                    "menus": { "view/title": [
+                        { "command": "one.go", "when": "view == one.panel" }
+                    ] }
+                 } }"#,
+        )
+        .expect("the manifest is written");
+        directory
+    }
+
+    /// An editor with an extension that brings a button with it.
+    fn an_editor_with_a_button(name: &str) -> NativeApplication {
+        let directory = a_project_with_an_extension_that_has_a_button(name);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+        app
+    }
+
+    #[test]
+    fn the_button_of_an_extension_is_in_the_title_bar_of_its_view() {
+        let mut app = an_editor_with_a_button("extension-button");
+        app.sidebar.section = the_section_of_the_view();
+
+        let actions = app.the_actions_of_the_title_bar();
+        assert_eq!(actions.len(), 1, "the extension brought one button");
+        // The button says the title of the command: one place says it.
+        assert_eq!(actions[0].title, "跑 One");
+        assert_eq!(actions[0].command, "one.go");
+    }
+
+    #[test]
+    fn a_section_of_the_editor_has_no_button() {
+        let mut app = an_editor_with_a_button("extension-button-other");
+        app.sidebar.section = Section::Builtin(activity_bar::Activity::Files);
+
+        assert!(
+            app.the_actions_of_the_title_bar().is_empty(),
+            "an extension does not put buttons on the sections of the editor"
+        );
+    }
+
+    #[test]
+    fn pressing_the_button_of_a_view_runs_its_command() {
+        let mut app = an_editor_with_a_button("extension-button-press");
+        app.sidebar.section = the_section_of_the_view();
+        let layout = app.window_layout(Size::new(1280.0, 800.0));
+
+        // The buttons of the title bar are worked out the way the window does
+        // it, and the one that is there is pressed.
+        let actions = app.the_actions_of_the_title_bar();
+        let mut measurer = codeweaver_ui::MonospaceMeasurer::new(8.0);
+        let buttons = sidebar::title_buttons(layout.sidebar, &actions, &mut measurer);
+        assert_eq!(buttons.len(), 1);
+        let button = &buttons[0];
+        app.press_the_side_bar(
+            Point {
+                x: button.rect.origin.x + 2.0,
+                y: button.rect.origin.y + 2.0,
+            },
+            layout.sidebar_content(),
+            &buttons,
+        );
+
+        // The command is the one of the extension: there is no host here, so
+        // the editor says that it cannot run it — and it says **which**
+        // command it was.
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("扩展宿主没有起来"), "got {status}");
+        assert!(status.contains("one.go"), "got {status}");
+    }
+
+    #[test]
+    fn a_menu_entry_that_is_not_the_extensions_own_is_refused() {
+        let directory = scratch_dir("extension-button-not-ours");
+        let extension = extensions::project_folder(&directory).join("one");
+        fs::create_dir_all(&extension).expect("the folder is made");
+        fs::write(
+            extension.join("extension.json"),
+            r#"{ "name": "one", "displayName": "One", "version": "1.0.0",
+                 "engines": { "codeweaver": ">=0.10.0" }, "main": "./main.js",
+                 "contributes": {
+                    "commands": [ { "command": "one.go", "title": "跑 One" } ],
+                    "views": { "sidebar": [
+                        { "id": "one.panel", "name": "我的面板" }
+                    ] },
+                    "menus": { "view/title": [
+                        { "command": "somebody.else", "when": "view == one.panel" }
+                    ] }
+                 } }"#,
+        )
+        .expect("the manifest is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+
+        assert!(app.extension_menu_buttons.is_empty(), "the button is not there");
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("somebody.else"), "got {status}");
+    }
+
+    #[test]
+    fn an_extension_that_is_switched_off_takes_its_button_with_it() {
+        let mut app = an_editor_with_a_button("extension-button-switch-off");
+        app.sidebar.section = the_section_of_the_view();
+        assert_eq!(app.the_actions_of_the_title_bar().len(), 1);
+
+        app.toggle_extension("one");
+        assert!(
+            app.the_actions_of_the_title_bar().is_empty(),
+            "the button of an extension that is off is gone"
         );
     }
 }

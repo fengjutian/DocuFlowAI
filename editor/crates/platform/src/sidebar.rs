@@ -104,6 +104,73 @@ impl Row {
     }
 }
 
+/// What a button of the title bar says and does.
+///
+/// The component does not know where the button comes from: it knows what the
+/// button says and what it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TitleAction {
+    /// The text of the button.
+    pub title: String,
+    /// The command the button runs.
+    pub command: String,
+}
+
+/// One button of the title bar, and where it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TitleButton {
+    /// The text of the button.
+    pub title: String,
+    /// The command the button runs.
+    pub command: String,
+    /// Where the button is drawn.
+    pub rect: Rect,
+}
+
+/// Works out where the buttons of the title bar are.
+///
+/// The buttons come **from the right**: the first one in the list is the one
+/// nearest to the edge of the window, the way VS Code puts the button of a
+/// view next to the edge.
+///
+/// A button that does not fit is **left out**: a button that is drawn half is
+/// a button that cannot be pressed.
+pub fn title_buttons(
+    panel: Rect,
+    actions: &[TitleAction],
+    measurer: &mut dyn TextMeasurer,
+) -> Vec<TitleButton> {
+    let mut buttons = Vec::new();
+    let mut right = panel.max_x() - PADDING;
+    for action in actions {
+        let width = measurer.measure(&action.title, 12.0).width + 14.0;
+        if right - width < panel.origin.x + PADDING {
+            break;
+        }
+        right -= width;
+        buttons.push(TitleButton {
+            title: action.title.clone(),
+            command: action.command.clone(),
+            rect: Rect::new(
+                right,
+                panel.origin.y + 3.0,
+                width,
+                TITLE_HEIGHT - 6.0,
+            ),
+        });
+    }
+    // The list keeps the order the extension wrote them in: the first one is
+    // the one nearest to the edge of the window.
+    buttons
+}
+
+/// The button under the point, if one is.
+pub fn hit_button(buttons: &[TitleButton], point: Point) -> Option<&TitleButton> {
+    buttons
+        .iter()
+        .find(|button| button.rect.contains(point))
+}
+
 /// The rows of the file tree, in the order they are drawn.
 ///
 /// The rows that do not fit in the panel are left out: a row that is drawn
@@ -171,12 +238,13 @@ fn kind_of(action: &Action) -> Option<file_icons::Kind> {
     }
 }
 
-/// Draws the section: its title and its rows.
+/// Draws the section: its title, the buttons of its title, and its rows.
 pub fn draw(
     scene: &mut FrameScene,
     viewport: Rect,
     panel: Rect,
     title: &str,
+    buttons: &[TitleButton],
     rows: &[Row],
     measurer: &mut dyn TextMeasurer,
 ) {
@@ -212,6 +280,28 @@ pub fn draw(
             family: TextFamily::SansSerif,
         },
     );
+
+    // The buttons of the title bar are on the right of the title: they are
+    // what the person can do with the section that is on screen.
+    for button in buttons {
+        scene.push_quad(button.rect, Color::rgb(0.17, 0.19, 0.24), viewport);
+        scene.push_text(
+            button.title.clone(),
+            Rect::new(
+                button.rect.origin.x + 7.0,
+                button.rect.origin.y + 2.0,
+                (button.rect.size.width - 10.0).max(1.0),
+                16.0,
+            ),
+            TextStyle {
+                clip: viewport,
+                color: TITLE_COLOR,
+                font_size: 12.0,
+                line_height: 16.0,
+                family: TextFamily::SansSerif,
+            },
+        );
+    }
 
     for row in rows {
         let indent = panel.origin.x + PADDING + row.depth as f32 * INDENT;
@@ -373,6 +463,7 @@ mod tests {
             Rect::new(0.0, 0.0, 800.0, 600.0),
             panel(),
             "文件",
+            &[],
             &rows,
             &mut measurer,
         );
@@ -398,6 +489,7 @@ mod tests {
             Rect::new(0.0, 0.0, 800.0, 600.0),
             panel(),
             "文件",
+            &[],
             &rows,
             &mut measurer,
         );
@@ -409,5 +501,62 @@ mod tests {
             name.origin.x,
             panel().origin.x + PADDING + INDENT + MARK_WIDTH
         );
+    }
+
+    /// A button of the title bar.
+    fn an_action(title: &str, command: &str) -> TitleAction {
+        TitleAction {
+            title: title.to_owned(),
+            command: command.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_buttons_of_the_title_bar_come_from_the_right() {
+        let mut measurer = MonospaceMeasurer::new(8.0);
+        let actions = vec![an_action("一", "one.go"), an_action("二", "two.go")];
+        let buttons = title_buttons(panel(), &actions, &mut measurer);
+        assert_eq!(buttons.len(), 2);
+        // The first one in the list is the one nearest to the edge of the
+        // window, the way VS Code puts it.
+        assert!(buttons[0].rect.max_x() > buttons[1].rect.max_x());
+        assert_eq!(buttons[0].title, "一");
+        assert_eq!(buttons[0].command, "one.go");
+    }
+
+    #[test]
+    fn a_button_that_does_not_fit_is_left_out() {
+        let mut measurer = MonospaceMeasurer::new(8.0);
+        let actions: Vec<TitleAction> = (0..8)
+            .map(|number| an_action("一个按钮", &format!("command{number}")))
+            .collect();
+        let buttons = title_buttons(panel(), &actions, &mut measurer);
+        assert!(
+            buttons.len() < actions.len(),
+            "the buttons that do not fit are left out"
+        );
+        // Every button that is there is whole: a button that is drawn half is
+        // a button that cannot be pressed.
+        for button in &buttons {
+            assert!(button.rect.max_x() <= panel().max_x());
+            assert!(button.rect.origin.x >= panel().origin.x);
+        }
+    }
+
+    #[test]
+    fn the_button_under_the_point_is_the_one_that_was_pressed() {
+        let mut measurer = MonospaceMeasurer::new(8.0);
+        let actions = vec![an_action("刷新", "one.go")];
+        let buttons = title_buttons(panel(), &actions, &mut measurer);
+        let button = &buttons[0];
+        let point = Point {
+            x: button.rect.origin.x + 2.0,
+            y: button.rect.origin.y + 2.0,
+        };
+        assert_eq!(
+            hit_button(&buttons, point).map(|one| one.command.as_str()),
+            Some("one.go")
+        );
+        assert!(hit_button(&buttons, Point { x: 0.0, y: 500.0 }).is_none());
     }
 }

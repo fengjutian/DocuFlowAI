@@ -134,6 +134,7 @@ fn the_extension(folder: &Path) -> Installed {
                 title: "Run one".to_owned(),
             }],
             views: Vec::new(),
+            menus: Vec::new(),
         },
         enabled: true,
     }

@@ -61,6 +61,24 @@ pub struct ViewContribution {
 /// manifest, and it is said out loud.
 pub const SIDEBAR_CONTAINER: &str = "sidebar";
 
+/// One entry an extension adds to a menu of the editor.
+///
+/// A menu entry is a **button**: it says which command it runs and which view
+/// it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuContribution {
+    /// The id of the command the entry runs.
+    pub command: String,
+    /// The id of the view whose title bar the entry is in.
+    pub view: String,
+}
+
+/// The name of the menu the entries go into.
+///
+/// The shape of the manifest is the one VS Code uses — a table of
+/// "menu → entries" — but the editor has one menu: the title bar of a view.
+pub const VIEW_TITLE_MENU: &str = "view/title";
+
 /// What an extension says about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -87,6 +105,8 @@ pub struct Manifest {
     pub commands: Vec<Contribution>,
     /// The views it adds to the side bar.
     pub views: Vec<ViewContribution>,
+    /// The entries it adds to the menus of the editor.
+    pub menus: Vec<MenuContribution>,
 }
 
 impl Manifest {
@@ -211,6 +231,7 @@ pub fn parse(text: &str) -> Loaded {
 
     let mut commands: Vec<Contribution> = Vec::new();
     let mut views: Vec<ViewContribution> = Vec::new();
+    let mut menus: Vec<MenuContribution> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut seen_views: BTreeSet<String> = BTreeSet::new();
     if let Some(contributes) = object.get("contributes") {
@@ -306,6 +327,66 @@ pub fn parse(text: &str) -> Loaded {
                     }
                     Some(_) => errors.push(format!("扩展 {name} 的 contributes.views 不是一个对象")),
                 }
+                match contributes.get("menus") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(menus_of_the_extension)) => {
+                        for (menu, list) in menus_of_the_extension {
+                            if menu != VIEW_TITLE_MENU {
+                                errors.push(format!(
+                                    "扩展 {name} 把菜单项放进了不认识的菜单 {menu}：现在只有 {VIEW_TITLE_MENU}"
+                                ));
+                                continue;
+                            }
+                            let Some(items) = list.as_array() else {
+                                errors.push(format!(
+                                    "扩展 {name} 的菜单 {menu} 里的条目不是一个列表"
+                                ));
+                                continue;
+                            };
+                            for (index, item) in items.iter().enumerate() {
+                                let number = index + 1;
+                                let Some(entry) = item.as_object() else {
+                                    errors.push(format!(
+                                        "扩展 {name} 的第 {number} 个菜单项不是一个对象"
+                                    ));
+                                    continue;
+                                };
+                                let command = entry
+                                    .get("command")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|command| !command.is_empty());
+                                let Some(command) = command else {
+                                    errors.push(format!(
+                                        "扩展 {name} 的第 {number} 个菜单项要有 command"
+                                    ));
+                                    continue;
+                                };
+                                let when = entry
+                                    .get("when")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|when| !when.is_empty());
+                                let Some(when) = when else {
+                                    errors.push(format!(
+                                        "扩展 {name} 的第 {number} 个菜单项没有 when：菜单项得说清是哪个视图的"
+                                    ));
+                                    continue;
+                                };
+                                match view_of_the_when(when) {
+                                    Some(view) => menus.push(MenuContribution {
+                                        command: command.to_owned(),
+                                        view,
+                                    }),
+                                    None => errors.push(format!(
+                                        "扩展 {name} 的第 {number} 个菜单项的条件看不懂：{when}（现在只认「view == 视图 id」）"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => errors.push(format!("扩展 {name} 的 contributes.menus 不是一个对象")),
+                }
             }
         }
     }
@@ -328,9 +409,29 @@ pub fn parse(text: &str) -> Loaded {
             activation,
             commands,
             views,
+            menus,
         }),
         errors,
     }
+}
+
+/// The view a `when` says, when it says one.
+///
+/// The editor understands **one** form of the condition: `view == <id>`. Any
+/// other condition is **refused with the reason**: a menu item that hangs
+/// nowhere is a menu item nobody can press. VS Code's condition language is
+/// much larger — pretending to understand it would put a button in the wrong
+/// place.
+fn view_of_the_when(when: &str) -> Option<String> {
+    let (left, right) = when.split_once("==")?;
+    if left.trim() != "view" {
+        return None;
+    }
+    let view = right.trim();
+    if view.is_empty() {
+        return None;
+    }
+    Some(view.to_owned())
 }
 
 /// Reads a manifest from a file.
@@ -591,6 +692,101 @@ mod tests {
         assert!(loaded.manifest.is_none(), "a manifest with a mistake is not used");
         assert!(
             loaded.errors.iter().any(|error| error.contains("两遍")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    /// A manifest with one entry in the menu of a view.
+    fn a_manifest_with_a_menu_entry() -> &'static str {
+        r#"{
+            "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+            "contributes": {
+                "menus": { "view/title": [
+                    { "command": "one.go", "when": "view == one.panel" }
+                ] }
+            }
+        }"#
+    }
+
+    #[test]
+    fn a_menu_entry_is_read_out_of_the_manifest() {
+        let loaded = parse(a_manifest_with_a_menu_entry());
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        let manifest = loaded.manifest.expect("the manifest is whole");
+        assert_eq!(manifest.menus.len(), 1);
+        assert_eq!(manifest.menus[0].command, "one.go");
+        assert_eq!(manifest.menus[0].view, "one.panel");
+    }
+
+    #[test]
+    fn a_menu_that_is_not_there_is_named() {
+        let loaded = parse(
+            r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+                 "contributes": {
+                    "menus": { "editor/context": [
+                        { "command": "one.go", "when": "view == one.panel" }
+                    ] }
+                 } }"#,
+        );
+        assert!(loaded.manifest.is_none());
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("editor/context")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn a_menu_entry_without_a_command_is_named() {
+        let loaded = parse(
+            r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+                 "contributes": {
+                    "menus": { "view/title": [ { "when": "view == one.panel" } ] }
+                 } }"#,
+        );
+        assert!(loaded.manifest.is_none());
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("command")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn a_menu_entry_without_a_condition_is_named() {
+        let loaded = parse(
+            r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+                 "contributes": {
+                    "menus": { "view/title": [ { "command": "one.go" } ] }
+                 } }"#,
+        );
+        assert!(loaded.manifest.is_none());
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("when")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn a_condition_that_is_not_understood_is_quoted_back() {
+        let loaded = parse(
+            r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+                 "contributes": {
+                    "menus": { "view/title": [
+                        { "command": "one.go", "when": "editorLangId == rust" }
+                    ] }
+                 } }"#,
+        );
+        assert!(loaded.manifest.is_none());
+        // The condition is quoted back: the person who wrote it has to see
+        // what the editor could not understand.
+        assert!(
+            loaded
+                .errors
+                .iter()
+                .any(|error| error.contains("editorLangId == rust")),
             "got {:?}",
             loaded.errors
         );

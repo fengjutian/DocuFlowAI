@@ -344,6 +344,79 @@ pub fn views_of(extensions: &[Installed]) -> Views {
     views
 }
 
+/// One button an extension puts in the title bar of a view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuButton {
+    /// The id of the view whose title bar the button is in.
+    pub view: String,
+    /// The text of the button: the title of the command it runs.
+    pub title: String,
+    /// The command the button runs.
+    pub command: String,
+    /// The id of the extension it belongs to.
+    pub extension_id: String,
+}
+
+/// The buttons the extensions add, and what was refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MenuButtons {
+    /// The buttons, in the order they are shown.
+    pub buttons: Vec<MenuButton>,
+    /// What was refused, one line per mistake.
+    pub refusals: Vec<String>,
+}
+
+/// The buttons the extensions put in the title bars of their views.
+///
+/// Three rules, and every one of them is said out loud:
+///
+/// * **An extension that is off has no buttons.** It is not in the list, so
+///   its buttons are not in the title bar.
+/// * **A command that is not the extension's own is refused.** A button that
+///   runs somebody else's command is a button the person cannot account for.
+/// * **A view that is not the extension's own is refused.** An extension does
+///   not put buttons on somebody else's view.
+pub fn menu_buttons_of(extensions: &[Installed]) -> MenuButtons {
+    let mut buttons = MenuButtons::default();
+    for installed in extensions.iter().filter(|one| one.enabled) {
+        let extension_id = installed.manifest.id();
+        let extension = installed.manifest.display_name.clone();
+        for entry in &installed.manifest.menus {
+            let Some(command) = installed
+                .manifest
+                .commands
+                .iter()
+                .find(|command| command.command == entry.command)
+            else {
+                buttons.refusals.push(format!(
+                    "扩展 {extension} 的菜单项要跑命令 {}，那不是它的命令",
+                    entry.command
+                ));
+                continue;
+            };
+            if !installed
+                .manifest
+                .views
+                .iter()
+                .any(|view| view.id == entry.view)
+            {
+                buttons.refusals.push(format!(
+                    "扩展 {extension} 的菜单项要挂在视图 {} 上，那不是它的视图",
+                    entry.view
+                ));
+                continue;
+            }
+            buttons.buttons.push(MenuButton {
+                view: entry.view.clone(),
+                title: command.title.clone(),
+                command: entry.command.clone(),
+                extension_id: extension_id.clone(),
+            });
+        }
+    }
+    buttons
+}
+
 /// One row of a view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewItem {
@@ -513,7 +586,7 @@ impl HostProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codeweaver_extensions::{Contribution, Manifest, ViewContribution};
+    use codeweaver_extensions::{Contribution, Manifest, MenuContribution, ViewContribution};
     use std::path::PathBuf;
 
     /// An extension as the discovery found it.
@@ -527,6 +600,17 @@ mod tests {
         with_main: bool,
         enabled: bool,
         views: Vec<(&str, &str)>,
+    ) -> Installed {
+        an_extension_with_menus(name, with_main, enabled, views, Vec::new())
+    }
+
+    /// An extension that adds views and menu entries to the editor.
+    fn an_extension_with_menus(
+        name: &str,
+        with_main: bool,
+        enabled: bool,
+        views: Vec<(&str, &str)>,
+        menus: Vec<(&str, &str)>,
     ) -> Installed {
         Installed {
             folder: PathBuf::from(format!("C:/ext/{name}")),
@@ -548,6 +632,13 @@ mod tests {
                     .map(|(id, name)| ViewContribution {
                         id: id.to_owned(),
                         name: name.to_owned(),
+                    })
+                    .collect(),
+                menus: menus
+                    .into_iter()
+                    .map(|(command, view)| MenuContribution {
+                        command: command.to_owned(),
+                        view: view.to_owned(),
                     })
                     .collect(),
             },
@@ -1034,5 +1125,74 @@ mod tests {
         let params = serde_json::json!({ "view": "one.panel", "items": "not a list" });
         let said = view_items_from(&params).expect_err("a list that is not a list is refused");
         assert!(said.contains("items"), "got {said}");
+    }
+
+    #[test]
+    fn the_button_of_a_menu_entry_runs_the_command_and_says_its_title() {
+        let buttons = menu_buttons_of(&[an_extension_with_menus(
+            "one",
+            true,
+            true,
+            vec![("one.panel", "我的面板")],
+            vec![("one.go", "one.panel")],
+        )]);
+        assert_eq!(buttons.buttons.len(), 1);
+        assert_eq!(buttons.buttons[0].view, "one.panel");
+        assert_eq!(buttons.buttons[0].command, "one.go");
+        // The button says the title of the command: one place says it.
+        assert_eq!(buttons.buttons[0].title, "Run one");
+        assert!(buttons.refusals.is_empty(), "got {:?}", buttons.refusals);
+    }
+
+    #[test]
+    fn an_extension_that_is_switched_off_has_no_button() {
+        let buttons = menu_buttons_of(&[an_extension_with_menus(
+            "one",
+            true,
+            false,
+            vec![("one.panel", "我的面板")],
+            vec![("one.go", "one.panel")],
+        )]);
+        assert!(buttons.buttons.is_empty());
+    }
+
+    #[test]
+    fn a_menu_entry_that_runs_a_command_of_another_one_is_refused() {
+        let buttons = menu_buttons_of(&[an_extension_with_menus(
+            "one",
+            true,
+            true,
+            vec![("one.panel", "我的面板")],
+            vec![("two.go", "one.panel")],
+        )]);
+        assert!(buttons.buttons.is_empty());
+        assert!(
+            buttons
+                .refusals
+                .iter()
+                .any(|refusal| refusal.contains("two.go")),
+            "got {:?}",
+            buttons.refusals
+        );
+    }
+
+    #[test]
+    fn a_menu_entry_on_the_view_of_another_one_is_refused() {
+        let buttons = menu_buttons_of(&[an_extension_with_menus(
+            "one",
+            true,
+            true,
+            vec![("one.panel", "我的面板")],
+            vec![("one.go", "two.panel")],
+        )]);
+        assert!(buttons.buttons.is_empty());
+        assert!(
+            buttons
+                .refusals
+                .iter()
+                .any(|refusal| refusal.contains("two.panel")),
+            "got {:?}",
+            buttons.refusals
+        );
     }
 }
