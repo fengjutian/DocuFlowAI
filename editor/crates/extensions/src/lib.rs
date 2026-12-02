@@ -20,5 +20,8 @@ pub use discovery::{
     discover, project_folder, user_folder, Discovery, Installed, FILE_NAME as MANIFEST_FILE_NAME,
 };
 pub use install::{install, is_in, uninstall};
-pub use manifest::{parse, read, Contribution, Loaded as LoadedManifest, Manifest};
+pub use manifest::{
+    parse, read, Contribution, Loaded as LoadedManifest, Manifest, ViewContribution,
+    SIDEBAR_CONTAINER,
+};
 pub use store::{read as read_store, user_path, write as write_store, Loaded as LoadedStore, Store};

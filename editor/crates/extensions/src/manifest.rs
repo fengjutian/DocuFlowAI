@@ -41,6 +41,26 @@ pub struct Contribution {
     pub title: String,
 }
 
+/// One view an extension adds to the side bar.
+///
+/// A view is a piece of the side bar that belongs to the extension: the
+/// extension puts its own rows in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewContribution {
+    /// The id of the view: `publisher.name.something`.
+    pub id: String,
+    /// The name the person reads above it.
+    pub name: String,
+}
+
+/// The name of the container the views go into.
+///
+/// The shape of the manifest is the one VS Code uses — a table of
+/// "container → views" — but the editor has one side bar, so there is one
+/// container. A view in a container that is not there is a mistake in the
+/// manifest, and it is said out loud.
+pub const SIDEBAR_CONTAINER: &str = "sidebar";
+
 /// What an extension says about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -65,6 +85,8 @@ pub struct Manifest {
     pub activation: Vec<String>,
     /// The commands it adds.
     pub commands: Vec<Contribution>,
+    /// The views it adds to the side bar.
+    pub views: Vec<ViewContribution>,
 }
 
 impl Manifest {
@@ -188,46 +210,103 @@ pub fn parse(text: &str) -> Loaded {
     }
 
     let mut commands: Vec<Contribution> = Vec::new();
+    let mut views: Vec<ViewContribution> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen_views: BTreeSet<String> = BTreeSet::new();
     if let Some(contributes) = object.get("contributes") {
         match contributes.as_object() {
             None => errors.push(format!("扩展 {name} 的 contributes 不是一个对象")),
-            Some(contributes) => match contributes.get("commands") {
-                None | Some(Value::Null) => {}
-                Some(Value::Array(items)) => {
-                    for (index, item) in items.iter().enumerate() {
-                        let number = index + 1;
-                        let Some(entry) = item.as_object() else {
-                            errors.push(format!(
-                                "扩展 {name} 的第 {number} 条 contributes.commands 不是一个对象"
-                            ));
-                            continue;
-                        };
-                        let command = entry.get("command").and_then(Value::as_str);
-                        let title = entry.get("title").and_then(Value::as_str);
-                        match (command, title) {
-                            (Some(command), Some(title))
-                                if !command.trim().is_empty() && !title.trim().is_empty() =>
-                            {
-                                if !seen.insert(command.to_owned()) {
-                                    errors.push(format!(
-                                        "扩展 {name} 把命令 {command} 写了两遍"
-                                    ));
-                                    continue;
+            Some(contributes) => {
+                match contributes.get("commands") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(items)) => {
+                        for (index, item) in items.iter().enumerate() {
+                            let number = index + 1;
+                            let Some(entry) = item.as_object() else {
+                                errors.push(format!(
+                                    "扩展 {name} 的第 {number} 条 contributes.commands 不是一个对象"
+                                ));
+                                continue;
+                            };
+                            let command = entry.get("command").and_then(Value::as_str);
+                            let title = entry.get("title").and_then(Value::as_str);
+                            match (command, title) {
+                                (Some(command), Some(title))
+                                    if !command.trim().is_empty() && !title.trim().is_empty() =>
+                                {
+                                    if !seen.insert(command.to_owned()) {
+                                        errors.push(format!(
+                                            "扩展 {name} 把命令 {command} 写了两遍"
+                                        ));
+                                        continue;
+                                    }
+                                    commands.push(Contribution {
+                                        command: command.to_owned(),
+                                        title: title.to_owned(),
+                                    });
                                 }
-                                commands.push(Contribution {
-                                    command: command.to_owned(),
-                                    title: title.to_owned(),
-                                });
+                                _ => errors.push(format!(
+                                    "扩展 {name} 的第 {number} 条命令要有 command 和 title"
+                                )),
                             }
-                            _ => errors.push(format!(
-                                "扩展 {name} 的第 {number} 条命令要有 command 和 title"
-                            )),
                         }
                     }
+                    Some(_) => {
+                        errors.push(format!("扩展 {name} 的 contributes.commands 不是一个列表"))
+                    }
                 }
-                Some(_) => errors.push(format!("扩展 {name} 的 contributes.commands 不是一个列表")),
-            },
+                match contributes.get("views") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(containers)) => {
+                        for (container, list) in containers {
+                            if container != SIDEBAR_CONTAINER {
+                                errors.push(format!(
+                                    "扩展 {name} 把视图放进了不认识的容器 {container}：现在只有 {SIDEBAR_CONTAINER}"
+                                ));
+                                continue;
+                            }
+                            let Some(items) = list.as_array() else {
+                                errors.push(format!(
+                                    "扩展 {name} 的容器 {container} 里的视图不是一个列表"
+                                ));
+                                continue;
+                            };
+                            for (index, item) in items.iter().enumerate() {
+                                let number = index + 1;
+                                let Some(entry) = item.as_object() else {
+                                    errors.push(format!(
+                                        "扩展 {name} 的第 {number} 个视图不是一个对象"
+                                    ));
+                                    continue;
+                                };
+                                let id = entry.get("id").and_then(Value::as_str);
+                                let view_name = entry.get("name").and_then(Value::as_str);
+                                match (id, view_name) {
+                                    (Some(id), Some(view_name))
+                                        if !id.trim().is_empty()
+                                            && !view_name.trim().is_empty() =>
+                                    {
+                                        if !seen_views.insert(id.to_owned()) {
+                                            errors.push(format!(
+                                                "扩展 {name} 把视图 {id} 写了两遍"
+                                            ));
+                                            continue;
+                                        }
+                                        views.push(ViewContribution {
+                                            id: id.to_owned(),
+                                            name: view_name.to_owned(),
+                                        });
+                                    }
+                                    _ => errors.push(format!(
+                                        "扩展 {name} 的第 {number} 个视图要有 id 和 name"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => errors.push(format!("扩展 {name} 的 contributes.views 不是一个对象")),
+                }
+            }
         }
     }
 
@@ -248,6 +327,7 @@ pub fn parse(text: &str) -> Loaded {
             engines,
             activation,
             commands,
+            views,
         }),
         errors,
     }
@@ -443,5 +523,76 @@ mod tests {
             r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" } }"#,
         );
         assert_eq!(loaded.manifest.expect("it is read").id(), "one");
+    }
+
+    /// A manifest with one view in the side bar.
+    fn a_manifest_with_a_view() -> &'static str {
+        r#"{
+            "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+            "contributes": {
+                "views": { "sidebar": [ { "id": "one.panel", "name": "我的面板" } ] }
+            }
+        }"#
+    }
+
+    #[test]
+    fn a_view_is_read_out_of_the_manifest() {
+        let loaded = parse(a_manifest_with_a_view());
+        assert!(loaded.errors.is_empty(), "got {:?}", loaded.errors);
+        let manifest = loaded.manifest.expect("the manifest is whole");
+        assert_eq!(manifest.views.len(), 1);
+        assert_eq!(manifest.views[0].id, "one.panel");
+        assert_eq!(manifest.views[0].name, "我的面板");
+    }
+
+    #[test]
+    fn a_view_in_a_container_that_is_not_there_is_named() {
+        let loaded = parse(
+            r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+                 "contributes": {
+                    "views": { "nowhere": [ { "id": "one.panel", "name": "我的面板" } ] }
+                 } }"#,
+        );
+        assert!(loaded.manifest.is_none());
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("nowhere")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn a_view_without_a_name_is_named() {
+        let loaded = parse(
+            r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+                 "contributes": {
+                    "views": { "sidebar": [ { "id": "one.panel" } ] }
+                 } }"#,
+        );
+        assert!(loaded.manifest.is_none());
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("id 和 name")),
+            "got {:?}",
+            loaded.errors
+        );
+    }
+
+    #[test]
+    fn the_same_view_twice_is_named() {
+        let loaded = parse(
+            r#"{ "name": "one", "version": "1.0.0", "engines": { "codeweaver": ">=0.10.0" },
+                 "contributes": {
+                    "views": { "sidebar": [
+                        { "id": "one.panel", "name": "一" },
+                        { "id": "one.panel", "name": "二" }
+                    ] }
+                 } }"#,
+        );
+        assert!(loaded.manifest.is_none(), "a manifest with a mistake is not used");
+        assert!(
+            loaded.errors.iter().any(|error| error.contains("两遍")),
+            "got {:?}",
+            loaded.errors
+        );
     }
 }

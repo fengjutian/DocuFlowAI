@@ -62,6 +62,12 @@ pub enum Action {
     ///
     /// The id is the one the extension is known by: `publisher.name`.
     ToggleExtension(String),
+    /// A command is run: the row of a view of an extension.
+    ///
+    /// The id is the id of the command: `publisher.name.something`.
+    RunCommand(String),
+    /// The row has no command: clicking it says so.
+    NoCommand,
 }
 
 /// One row of the side bar.
@@ -159,7 +165,9 @@ fn kind_of(action: &Action) -> Option<file_icons::Kind> {
         Action::None
         | Action::ToggleBreakpoint(_)
         | Action::ToggleDirectory(_)
-        | Action::ToggleExtension(_) => None,
+        | Action::ToggleExtension(_)
+        | Action::RunCommand(_)
+        | Action::NoCommand => None,
     }
 }
 

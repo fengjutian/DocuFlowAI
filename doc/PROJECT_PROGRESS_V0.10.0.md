@@ -2,7 +2,7 @@
 
 文档号：`V0.10.0`  
 产品版本：`0.10.0`  
-状态：进行中（DF-1001 至 DF-1005 已实现并有可追溯证据；窗口级验收待跑）  
+状态：进行中（DF-1001 至 DF-1006 已实现并有可追溯证据；窗口级验收待跑）  
 更新日期：2026-12-01
 
 ---
@@ -21,13 +21,15 @@ V0.9.0 把**工作区**这一层补齐了：一个 `.code-workspace` 文件可�
 4. **扩展的话进状态栏**：宿主发来的 `showMessage` 进状态栏，`log` 进开发者面板的日志。
 5. **宿主起不来、扩展跑不起来、命令没人接，都要明说**：不静默。
 
-本期**不做**的（结转在 §7）：扩展 API 的完整面（写文件、编辑器访问、侧边栏视图、菜单）、扩展市场的任何事情。
+本期**不做**的（结转在 §7）：扩展 API 剩下的最后一件（**菜单贡献**）、扩展市场的任何事情（装 zip、装远端、市场的任何事情都没有）。
 
 这一期还有第二件：**DF-1002 扩展 API 第一版**——扩展能用的东西只有「执行一条命令」与「说两句话」，这一版让它**能碰到编辑器**：**宿主能反过来问编辑器**（工作区有几个根、读一个文件、编辑器里开着的是哪个文件），扩展拿到的答案就是真的。**对话的方向要翻过来**，这是这一版最容易做错的地方（顺序地等答案会死锁）。
 
 这一期还有第三件：**DF-1003 扩展能改编辑器**（替换选区、移动光标、写一个没开着的文件），以及**第四件 DF-1004 扩展的安装、卸载与重载**——到这一期为止，扩展仍然是**要人自己把文件夹拷进去**的：装不上、卸不掉，编辑器也**分不清**哪些是它装的、哪些是工程里的源码。DF-1004 补上这一段：**装**（写一个文件夹的路径，它被复制到扩展目录，命令立刻进面板）、**卸**（挑一个扩展，**再说一遍要删的是哪个文件夹**，回车才删）、**重载**（重扫 + **宿主重启**，新装的扩展宿主才知道）。
 
 这一期还有第五件：**DF-1005 扩展能改别的文件里的文本**——DF-1003 改的是**当前打开的文件**（改的是编辑器手里的东西），改**别的文件**是另一回事：那个文件可能开着（改它的缓冲区），也可能没开（改磁盘）。**这两种改法不能混**，混了屏幕上和磁盘上就是两份文字。这一版把两条路都分了：**开着就改那个标签的缓冲区**（一次事务、可撤销、标脏、告诉那个文件的语言服务器），**没开着就写磁盘**（走工作区自己的写路，不覆盖别人改过的文件，**而且撤销不回来——状态栏要说清**）。
+
+这一期还有第六件：**DF-1006 扩展能有自己的侧边栏视图**——扩展的命令进了命令面板（DF-1001），但**扩展没有自己的地方**：它想在侧边栏里摆自己的东西，只能等编辑器哪天加一个分区。这一版让扩展**自己声明一个视图**（清单里的 `contributes.views`），**活动栏上就多一个图标**，点它侧边栏就切过去，**扩展把行推进来**（`context.setViewItems`），行就画在那里，**点一行跑它带的命令**。
 
 **这一版的形状跟前面几轮一样**：**纯计算放组件，窗口只做接线**。
 
@@ -58,7 +60,7 @@ V0.9.0 把**工作区**这一层补齐了：一个 `.code-workspace` 文件可�
 | 开发工具 | 任务运行器、交互式终端、Git 面板、全局搜索与替换、分支与远端（DF-0904） | 真伪终端（PTY）、终端多标签、图形化的冲突解决 | 基础可用 |
 | 外壳与命令 | 命令注册表、命令面板、活动栏与侧边栏分区、行号槽、底部状态栏、键位可改、开发模式、Codicons（DF-0909）、扩展视图（DF-0920）、**扩展的命令进命令表（DF-1001）** | 窗口级验收 | 可用 |
 | 编辑体验 | 缩略图滑块、面包屑、文件图标、缩放、分屏视图、多光标补齐 | 窗口级验收 | 可用 |
-| **扩展生态（本期）** | 清单与发现（DF-0920）、**宿主接到窗口上（DF-1001）**、**扩展能反问编辑器：读工作区的根、读文件、看当前打开的文件（DF-1002）**、**扩展能让编辑器做事：替换选区、移动光标、写文件（DF-1003）**、**扩展装得上、卸得掉、读得回来（DF-1004）**、**扩展能改别的文件里的文本（DF-1005）** | 侧边栏视图、菜单、装 zip 与远端、扩展视图的过滤 | 进行中 |
+| **扩展生态（本期）** | 清单与发现（DF-0920）、**宿主接到窗口上（DF-1001）**、**扩展能反问编辑器：读工作区的根、读文件、看当前打开的文件（DF-1002）**、**扩展能让编辑器做事：替换选区、移动光标、写文件（DF-1003）**、**扩展装得上、卸得掉、读得回来（DF-1004）**、**扩展能改别的文件里的文本（DF-1005）**、**扩展能有自己的侧边栏视图（DF-1006）** | 菜单贡献、装 zip 与远端、扩展视图的过滤 | 进行中 |
 
 ## 3. V0.10.0 开发项
 
@@ -117,7 +119,7 @@ export function activate(context) {
 
 `context` 上有五样东西：扩展的 id、扩展的文件夹、`registerCommand`、`log`、`showInformationMessage`。
 
-已知边界（本版本内不做，写在 §7 结转里）：扩展 API 的完整面（文件读写、编辑器访问、侧边栏视图、菜单）、扩展的安装与卸载、`activationEvents` 的完整语义（这一版**只在命令被按下时**才加载扩展；`onLanguage`、`onView` 等没有实现）、扩展的调试与热重载。
+已知边界（本版本内不做，写在 §7 结转里）：扩展 API 的完整面（**菜单**；文件读写、编辑器访问、侧边栏视图已在 DF-1002/1003/1006 补上）、扩展的安装与卸载（DF-1004 已补上）、`activationEvents` 的完整语义（这一版**只在命令被按下时**才加载扩展；`onLanguage`、`onView` 等没有实现）、扩展的调试与热重载。
 
 ### DF-1002 扩展 API 第一版（已实现，见 §6）
 
@@ -163,7 +165,7 @@ export function activate(context) {
 - **`codeweaver-hermes-lab/src/extension-host/host.ts`**：`context` 上多三个方法（`workspaceFolders()` / `readFile(path)` / `activeFile()`），底下是 `ask()`——**问题先放一边**，程序把它写给编辑器；答案按编号**唤醒那个 `await`**。
 - **`codeweaver-hermes-lab/src/extension-host/extension-host.ts`**：**主循环不再 `await handle(...)`**——扩展跑着的时候可能在等编辑器，而编辑器在等宿主把问题读走，两个都等就死锁。所以：编辑器的问题**排队按顺序答**，宿主的反问**随时写出去**，答案到了再唤醒那个 `await`。
 
-已知边界（本版本内不做，写在 §7 结转里）：扩展 API 的完整面（写文件、编辑器访问（读文本、设选区、插入文本）、侧边栏视图、菜单贡献）、扩展的安装与卸载、`activationEvents` 的完整语义（这一版**只在命令被按下时**才加载扩展）、扩展的调试与热重载。
+已知边界（本版本内不做，写在 §7 结转里）：扩展 API 的完整面（**菜单贡献**；写文件、编辑器访问、侧边栏视图已在 DF-1003/1005/1006 补上）、扩展的安装与卸载（DF-1004 已补上）、`activationEvents` 的完整语义（这一版**只在命令被按下时**才加载扩展）、扩展的调试与热重载。
 
 ### DF-1003 扩展能改编辑器（写的那一面）（已实现，见 §6）
 
@@ -207,7 +209,7 @@ await context.writeFile("C:/proj/a.txt", "内容");
 - **`crates/platform/src/lib.rs` 的 `write_a_file_for_the_host`**：**开着**的文件**拒写**（屏幕上的与磁盘上的会不是同一份文字）；没开着的**走工作区自己的写路**（`workspace.open` + `workspace.save`），所以**别人在磁盘上改过的文件不会被覆盖**。
 - **`codeweaver-hermes-lab/src/extension-host/host.ts`**：`context` 上多三个方法。
 
-已知边界（本版本内不做，写在 §7 结转里）：扩展改**别的**文件里的文本（这一版只改当前打开的文件）、侧边栏视图、菜单贡献、扩展的安装与卸载、热重载。
+已知边界（本版本内不做，写在 §7 结转里）：扩展改**别的**文件里的文本（这一版只改当前打开的文件，DF-1005 已补上）、侧边栏视图（DF-1006 已补上）、菜单贡献、扩展的安装与卸载（DF-1004 已补上）、热重载。
 
 ### DF-1004 扩展的安装、卸载与重载（已实现，见 §6）
 
@@ -245,7 +247,7 @@ await context.writeFile("C:/proj/a.txt", "内容");
 - **`crates/platform/src/lib.rs`**：三条命令（`extension.install` / `extension.uninstall` / `extension.reload`）；装完/卸完/重载完都**重扫并重挂命令**；重载**重启宿主**（关掉现在的会话，另起一个）。
 - **假宿主多说一句**：`crates/extension-host/src/fake.rs` 的握手回答里**带上它被告知的扩展清单**——没有这一句，「宿主被重启了、而且知道新装的扩展」这件事**验不了**。
 
-### DF-1005 扩展能改别的文件里的文本（本期实现，见 §6）
+### DF-1005 扩展能改别的文件里的文本（已实现，见 §6）
 
 DF-1003 让扩展能改**当前打开的文件**；这一版让它能改**别的文件**。
 
@@ -295,13 +297,80 @@ await context.editFile("C:/work/a.txt", [
   - `edit_a_file_for_the_host`——**开着就改那个标签的缓冲区**（一次事务、标脏、告诉那个文件的语言服务器），**没开着就写盘**（走工作区自己的写路）。
 - **`codeweaver-hermes-lab/src/extension-host/host.ts`**：`context` 上多 `editFile(path, edits)`。
 
-已知边界（本版本内不做，写在 §7 结转里）：改**没开着的**文件的改动**撤销不回来**、扩展改文件时的**权限与审批**（现在没有这一层）、扩展**读别的文件的结构**（现在是整个文本）、侧边栏视图、菜单贡献。
+已知边界（本版本内不做，写在 §7 结转里）：改**没开着的**文件的改动**撤销不回来**、扩展改文件时的**权限与审批**（现在没有这一层）、扩展**读别的文件的结构**（现在是整个文本）、侧边栏视图（DF-1006 已补上）、菜单贡献。
+
+### DF-1006 扩展能有自己的侧边栏视图（已实现，见 §6）
+
+DF-1001 让扩展的**命令**进了命令面板；这一版让扩展能占一块**自己的地方**——侧边栏里一个**它自己的视图**，里面是**它自己给的行**。
+
+清单的形状**对齐 VS Code**（`contributes.views` 是一张「容器 → 视图」的表），但**规则是编辑器自己的**：
+
+```json
+"contributes": {
+  "views": {
+    "sidebar": [
+      { "id": "my-ext.panel", "name": "我的面板" }
+    ]
+  }
+}
+```
+
+这一版的规则：
+
+1. **容器只认 `"sidebar"`**：CodeWeaver 的侧边栏就这一个容器。**容器名不认识 → 清单错**，逐条说清（跟别的清单错一样）。
+2. **视图要有 `id` 与 `name`**；**同一个 id 写了两遍 → 清单错**。
+3. **视图 = 活动栏上的一个图标**（在内置的五个之后），侧边栏的标题是视图的 `name`。
+4. **关掉的扩展没有视图**；**没有 `main` 的扩展也没有视图**——没有程序就推不了内容，点了永远是空的，**要明说**，不是一个空图标。
+5. **两个扩展贡献同一个视图 id → 先来的赢**，后来的**被拒并明说**（谁占了、是谁的）。
+6. **点那个图标 → 侧边栏切过去，并且请宿主加载那个扩展**（扩展不加载就没有内容可推）。
+7. **扩展自己把行推进来**：
+
+   ```js
+   await context.setViewItems("my-ext.panel", [
+     { title: "第一条", detail: "说明", command: "my-ext.doIt" }
+   ]);
+   ```
+
+   协议方法 `view/setItems`，参数 `{ "view": "...", "items": [ { "title": "...", "detail": "...", "command": "..." } ] }`。
+8. **整份替换**：一次 `setViewItems` 是这个视图的**全部**内容，不是追加。
+9. **视图 id 不认识 → 拒并明说**（扩展不能往不存在的视图里放东西）；**行没有 `title` → 拒并明说**（第几行）。
+10. **点一行 → 跑那一行的 `command`**；**没有 `command` 的行点了要明说**（不是按了没反应）。
+11. **空视图要说清**：侧边栏写「这个视图还没有内容」，并说清是哪个扩展的。
+
+验收标准：
+
+- **活动栏上多一个图标**：装了带视图的扩展，活动栏上真的有它的图标，标题是视图的名字。
+- **点它真的有内容**：点图标 → 侧边栏切过去 → **请宿主加载那个扩展** → 扩展推来的行**真的画出来**（标题与说明都在）。
+- **点一行真的跑命令**：那一行的 `command` 被执行了。
+- **视图 id 不认识要拒**：扩展拿到的是理由，不是「成功」。
+- **行没有 title 要拒**：说清是第几行。
+- **关掉的扩展没有视图**；**没有 `main` 的扩展没有视图，而且明说**。
+- **两个扩展抢同一个视图 id**：先来的赢，后来的**被拒并明说**。
+- **清单的错带出来**：容器名不认识、视图 id 写了两遍 → **清单错**，明说。
+- **空视图说清**。
+- **分层**：协议在 `crates/extension-host`；清单在 `crates/extensions`；「视图与行的读法」与「活动栏怎么摆」在 `crates/platform` 的组件里（**不认识窗口**）；窗口只做接线、存内容与画行。
+- **单元测试覆盖**：清单（对与错）、纯计算、活动栏（图标、命中、键盘）、窗口（图标出现、点它加载扩展、行画出来、点行跑命令）、运行时（`setViewItems` 发的是 `view/setItems`）。
+
+实现落点：
+
+- **`crates/extensions/src/manifest.rs`**：`ViewContribution`（id 与 name）、`Manifest.views`、清单的读与错。
+- **`crates/extension-host/src/protocol.rs`**：方法常量 `view/setItems`。
+- **`crates/platform/src/extension_host.rs`**：
+  - `ExtensionView`——**一个视图**（id、名字、属于哪个扩展）。
+  - `views_of(extensions)`——**哪些扩展贡献了视图**：关掉的与没有 `main` 的不给，**抢同一个 id 的先来的赢**，后来的**被拒并明说**。
+  - `view_items_from(params)`——**把参数读成行**：不是行就**拒**，并说清缺了什么。
+  - `is_a_change` 加 `view/setItems`——它是「让编辑器做事」。
+- **`crates/platform/src/activity_bar.rs`**：`Section`——**侧边栏的那一块**（内置的分区，或扩展加的视图）；活动栏按「内置的 + 扩展的」摆；命中与键盘都按这个列表走。
+- **`crates/platform/src/lib.rs`**：接线——扩展的视图进活动栏、侧边栏画出那些行、点视图请宿主加载扩展、点行跑命令、`view/setItems` 落到存内容的地方。
+- **`codeweaver-hermes-lab/src/extension-host/host.ts`**：`context` 上多 `setViewItems(view, items)`。
+
+已知边界（本版本内不做，写在 §7 结转里）：视图的**内容不是扩展自己画的**（是编辑器画的行，扩展不能画图、不能定样式）、**视图不能刷新自己**（没有 `refresh` 这个 API）、**一个扩展不能往别的扩展的视图里放东西**（视图 id 判重，但没做「谁 owns 谁」的检查）、**菜单贡献**。
 
 ## 4. 未开发功能拆分
 
 ### 仍留在 V0.10.0 后面的
 
-- 扩展 API 的完整面：侧边栏视图、菜单贡献。（文件读写与编辑器访问已经做了一部分：DF-1002/1003 读与改当前文件，DF-1005 改别的文件。）
+- 扩展 API 的完整面：**菜单贡献**。（其余的已经做了一部分：DF-1002/1003 读与改当前文件，DF-1005 改别的文件，DF-1006 自己的侧边栏视图。）
 - ~~扩展的安装与卸载~~ —— **已补上（DF-1004）**：装（写一个文件夹的路径，它被复制到扩展目录）、卸（挑一个扩展，**再说一遍要删哪个文件夹**，回车才删）、重载（重扫 + 宿主重启）。
 - 扩展视图的过滤与搜索。
 - `activationEvents` 的完整语义：这一版只在命令被按下时加载扩展；`onLanguage`、`onView` 等没有。
@@ -349,12 +418,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 
 | 检查 | 在哪 | 结果 |
 |---|---|---|
-| 协议：`initialize` 带 `activationEvents`、`activate` 的参数、坏行、坏 JSON、**宿主发来的请求被读成问题而不是丢掉**、**回答不会被读成问题**、编辑器答得出与拒得掉 | `crates/extension-host/src/protocol.rs`（15 个单测） | 通过 |
+| 协议：`initialize` 带 `activationEvents`、`activate` 的参数、坏行、坏 JSON、**宿主发来的请求被读成问题而不是丢掉**、**回答不会被读成问题**、编辑器答得出与拒得掉 | `crates/extension-host/src/protocol.rs`（14 个单测） | 通过 |
 | 协议（进程级）：握手、`activate`、`executeCommand`、未知方法、宿主日志、死掉的宿主、不是消息的行 | `crates/extension-host/tests/client.rs`（7 个） | 通过 |
-| 会话（进程级，对着假宿主）：握手答了、**命令先加载扩展再执行**、已加载的扩展不再加载、`showMessage` 与 `log` 分流、宿主说胡话、**扩展加载不起来时排队的命令一起说清楚**、宿主死了、**宿主反问编辑器：问题交出来、答案按编号回去、命令等到了答案才完** | `crates/extension-host/tests/session.rs`（9 个） | 通过 |
-| 命令的归属：命令进命令表、**分组是扩展名**、没有 `main` 的命令标出来、关掉的扩展没有命令、给宿主的清单只有关着且有程序的 | `crates/platform/src/extension_host.rs`（17 个单测） | 通过 |
+| 会话（进程级，对着假宿主）：握手答了、**命令先加载扩展再执行**、已加载的扩展不再加载、`showMessage` 与 `log` 分流、宿主说胡话、**扩展加载不起来时排队的命令一起说清楚**、宿主死了、**宿主反问编辑器：问题交出来、答案按编号回去、命令等到了答案才完**、**宿主说出它被告知了哪些扩展** | `crates/extension-host/tests/session.rs`（10 个） | 通过 |
+| 命令的归属：命令进命令表、**分组是扩展名**、没有 `main` 的命令标出来、关掉的扩展没有命令、给宿主的清单只有关着且有程序的 | `crates/platform/src/extension_host.rs`（11 个单测） | 通过 |
 | 编辑器能答什么：根被说出来、文件被读出来、**读不到的文件被拒（不是空文件）**、当前打开的文件被说出来、**没有打开文件是 null**、不认识的方法被拒 | `crates/platform/src/extension_host.rs`（同上的 6 个） | 通过 |
-| **编辑器能被改**：哪些方法是「做」、**行列↔偏移（列按字符算）**、行越界带理由、列越界带理由、**替换选区是一次事务（一次撤销整体回退）**、没有选区就插在光标处、**光标移到指定行列**、地方不在就不动 | `crates/platform/src/extension_host.rs`（再 12 个） | 通过 |
+| **编辑器能被改**：哪些方法是「做」、**行列↔偏移（列按字符算）**、行越界带理由、列越界带理由、**替换选区是一次事务（一次撤销整体回退）**、没有选区就插在光标处、**光标移到指定行列**、地方不在就不动 | `crates/platform/src/extension_host.rs`（再 11 个） | 通过 |
 | **窗口里的写**：**开着的文件不写**（说清楚该用哪个）、没开着的**写得成**、**不存在的文件不写**、**改完文本是脏的**、**没有打开文件时明说**、**光标真的移了** | `crates/platform/src/lib.rs`（再 6 个） | 通过 |
 | 窗口的接线：命令在命令面板里、关掉扩展命令就没了、没有 `main` 的命令按下去明说、没有宿主时明说、宿主起不来明说 | `crates/platform/src/lib.rs`（8 个） | 通过 |
 | 面板：分组**画在命令前面**、**按分组筛**（写扩展的名字能筛出它的命令） | `crates/platform/src/command_palette.rs`（2 个） | 通过 |
@@ -376,8 +445,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 | **行列越界要拒并说清**：行超出、列超出、**行号从 1 起算（第 0 行拒）**、**列按字符算（一行中文里「第 3 列」是第三个字）** | `crates/platform/src/lib.rs`（`a_change_that_is_outside_the_file_is_refused_and_the_reason_is_said`、`a_line_starts_at_one`、`the_column_of_a_change_counts_characters`） | 通过 |
 | **读不到的文件要拒**：路径读不了 → **拒**，不假装是空文件 | `crates/platform/src/lib.rs`（`a_file_that_cannot_be_read_is_not_changed`） | 通过 |
 | **运行时那侧**：扩展能调 `context.editFile`，发的是 `workspace/editFile`，**参数形状对**；**编辑器拒了的时候扩展拿到的是理由** | `codeweaver-hermes-lab/src/tests/unit/extension-host.test.ts`（`an extension can make the editor change the text of another file`、`a change of another file that the editor refuses says why`） | 通过 |
+| **清单读得对**：视图有 **id 与 name**，容器只有 **`sidebar`** 认识 | `crates/extensions/src/manifest.rs`（`a_view_is_read_out_of_the_manifest`） | 通过 |
+| **清单的错带出来**：**容器名不认识**、**视图没有 id/name**、**视图 id 写了两遍** → **清单错**，明说 | `crates/extensions/src/manifest.rs`（`a_view_in_a_container_that_is_not_there_is_named`、`a_view_without_a_name_is_named`、`the_same_view_twice_is_named`） | 通过 |
+| **视图是谁的**：**关掉的扩展没有视图**、**没有 `main` 的扩展没有视图而且明说**、**两个扩展抢同一个 id 先来的赢、后来的被拒并明说** | `crates/platform/src/extension_host.rs`（`the_view_of_an_extension_is_a_section_of_the_side_bar`、`an_extension_that_is_switched_off_has_no_view`、`an_extension_without_a_program_has_no_view_and_says_so`、`the_first_view_with_an_id_wins_and_the_other_one_is_told`） | 通过 |
+| **行怎么读**：读得对（标题、说明、命令）、**行没有 title 拒**、**视图没有 id 拒**、**items 不是列表拒** | `crates/platform/src/extension_host.rs`（`the_rows_of_a_view_are_read_out_of_what_the_host_asked`、`a_row_without_a_title_is_refused_with_the_reason`、`a_view_without_an_id_is_refused_with_the_reason`、`rows_that_are_not_rows_are_refused_with_the_reason`） | 通过 |
+| **活动栏**：**扩展的视图在活动栏上**（在内置五个之后）、**能被点到**、**两个 id 一样是一个分区**、**键盘能走进它**、**走了的视图退回第一个** | `crates/platform/src/activity_bar.rs`（`the_view_of_an_extension_is_on_the_bar_after_the_own_ones`、`the_view_of_an_extension_can_be_clicked`、`two_views_with_one_id_are_one_section`、`the_keyboard_walks_into_the_view_of_an_extension`、`a_section_that_is_gone_falls_back_to_the_first_one`） | 通过 |
+| **窗口**：**视图进了活动栏**、**行真的画在侧边栏里**、**整份替换不是追加**、**不认识的视图 id 拒**、**空视图说清（并说是谁的视图）**、**没有命令的行按了说清**、**有命令的行真的跑那条命令**、**没有的命令说清**、**宿主重启后旧的行扔掉**、**扩展分区里说得有几个视图** | `crates/platform/src/lib.rs`（DF-1006 的 11 个） | 通过 |
+| **点视图真的会去装那个扩展**：点了 → **请宿主加载那个扩展**（对着假宿主） | `crates/platform/src/lib.rs`（`clicking_the_view_of_an_extension_asks_the_host_to_load_it`） | 通过 |
+| **运行时那侧**：扩展能调 `context.setViewItems`，发的是 **`view/setItems`**，**视图与行都对**；**编辑器拒了的时候扩展拿到的是理由** | `codeweaver-hermes-lab/src/tests/unit/extension-host.test.ts`（`an extension can put rows into a view of the side bar`、`a view the editor refuses says why`） | 通过 |
 
-`cargo test --workspace`：**1272 个测试全部通过，0 失败**（`codeweaver-platform` 795 个、`codeweaver-extension-host` 32 个、`codeweaver-extensions` 32 个，其余各 crate 见下）。
+`cargo test --workspace`：**1301 个测试全部通过，0 失败**（`codeweaver-platform` 820 个 lib + 6 个进程级检查 = 826、`codeweaver-extension-host` 32 个、`codeweaver-extensions` 36 个，其余各 crate 见下）。**注意**：`codeweaver-platform` 的那两个进程级检查（真调试适配器、真扩展宿主）在没有环境变量时**自己跳过**（缺 Node 或缺适配器就**大声 BLOCKED**，不是静默通过）——**真运行时的证据在下面「真运行时」那一段**，不靠这一行。
 `cargo clippy --workspace --all-targets`：退出码 0；只剩 3 条既有告警（`status_line`、`folding::is_empty/len`、`layout::of`），**没有一条是本期代码的**。
 
 **真运行时（真 Node 宿主 + 真扩展）——通过**
@@ -391,22 +468,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 - 结果：`a_real_host_loads_a_real_extension_and_runs_its_command ... ok` 与 `an_installed_extension_is_really_loaded_and_its_command_really_runs ... ok`（2 passed, 0 failed）；报告在 `editor/.dev-logs/extension-host-check.json`，日志在 `editor/.dev-logs/extension-host-check.log`。
 - **第二个检查是 DF-1004 的**：它走的是**编辑器装扩展的那条路**——把文件夹**复制**到扩展目录、**读清单**、把装好的扩展交给宿主——然后真 Node 宿主**真的加载了它、真的跑了它的命令**（结果里有 `EXT-RESULT`）。装出来的那一份是**真能跑的**，不是只有清单好看。
 - **这一版（DF-1005）的证据也在这个脚本里**：真扩展调 `context.editFile(...)`，检查脚本（扮演编辑器）**被问到的是另一个文件**，**行列与新文字都对得上**（`startLine 1 / startColumn 1 / endLine 1 / endColumn 6 / text "EXT-EDITED"`）——**协议这一侧的真实现与编辑器这一侧对得上**，不是自己跟自己对。
+- **DF-1006 的证据也在这个脚本里**：真扩展调 `context.setViewItems("one.panel", [...])`，检查脚本**被问到的是那个视图**，**行也对得上**（`title "EXT-ROW"`、`detail "EXT-DETAIL"`）——**真扩展真的能往视图里放东西**，不是只有 mock 会。
 - 这个脚本**不碰桌面**：不起窗口、不抢焦点、不动指针，所以本地就能跑。
 
 **运行时（ACP 端点 + 扩展宿主，`npm test`）——通过**
 
-`codeweaver-hermes-lab`：708 个测试，707 通过，0 失败，1 跳过（跳过的是 `Hermes HTTP API creates a run and returns an identifier`，需要 Hermes 运行时，与本期无关）。其中扩展宿主的 19 个单测在 `src/tests/unit/extension-host.test.ts`：握手、加载扩展、命令真跑、扩展说的话回得来、没人接的命令说清楚、加载不了说清楚、没有 `activate` 说清楚、命令失败说清楚、方法不存在说清楚、**扩展问编辑器要根（答案按编号回去）**、**扩展问编辑器要文件的内容**、**编辑器拒了的时候扩展拿到的是理由**、**没有打开文件时是 null**、**扩展让编辑器替换选区**、**扩展让编辑器移动光标**、**扩展让编辑器写文件**、**编辑器拒掉的改动理由回到扩展**、**扩展让编辑器改另一个文件里的文本（DF-1005）**、**改另一个文件被拒时理由回到扩展（DF-1005）**。
+`codeweaver-hermes-lab`：710 个测试，709 通过，0 失败，1 跳过（跳过的是 `Hermes HTTP API creates a run and returns an identifier`，需要 Hermes 运行时，与本期无关）。其中扩展宿主的 21 个单测在 `src/tests/unit/extension-host.test.ts`：握手、加载扩展、命令真跑、扩展说的话回得来、没人接的命令说清楚、加载不了说清楚、没有 `activate` 说清楚、命令失败说清楚、方法不存在说清楚、**扩展问编辑器要根（答案按编号回去）**、**扩展问编辑器要文件的内容**、**编辑器拒了的时候扩展拿到的是理由**、**没有打开文件时是 null**、**扩展让编辑器替换选区**、**扩展让编辑器移动光标**、**扩展让编辑器写文件**、**编辑器拒掉的改动理由回到扩展**、**扩展让编辑器改另一个文件里的文本（DF-1005）**、**改另一个文件被拒时理由回到扩展（DF-1005）**、**扩展往视图里放行（DF-1006）**、**视图被拒时理由回到扩展（DF-1006）**。
 
 **没有跑的（不算通过）**
 
-- **窗口级验收一次都没跑**：命令面板里看得见扩展的命令、分组是扩展名、按下去扩展真跑、**装上去的扩展在面板里看得见**——这些要开窗口，而窗口级脚本会抢焦点、动指针。本期只写了真宿主的**非窗口**证据（§6.2 的真运行时那一段）。窗口级的脚本还没写，要写的话是 `editor/tools/extension-host-window-check.ps1`（走 `Ctrl+Shift+P` 搜扩展的命令、选中、看状态栏；`Ctrl+Alt+E` 装、`Ctrl+Alt+X` 卸、`Ctrl+Alt+R` 重载），**留到统一回归那一轮**。
-- 本期**没有**做：侧边栏视图、菜单贡献、扩展视图的过滤、**只换一个扩展**的热重载、装 zip 与远端。
+- **窗口级验收一次都没跑**：命令面板里看得见扩展的命令、分组是扩展名、按下去扩展真跑、**装上去的扩展在面板里看得见**、**活动栏上看得见扩展的视图、点它侧边栏里真的有行**——这些要开窗口，而窗口级脚本会抢焦点、动指针。本期只写了真宿主的**非窗口**证据（§6.2 的真运行时那一段）。窗口级的脚本还没写，要写的话是 `editor/tools/extension-host-window-check.ps1`（走 `Ctrl+Shift+P` 搜扩展的命令、选中、看状态栏；`Ctrl+Alt+E` 装、`Ctrl+Alt+X` 卸、`Ctrl+Alt+R` 重载；**点活动栏上扩展的图标，看侧边栏里有没有那几行**），**留到统一回归那一轮**。
+- 本期**没有**做：菜单贡献、扩展视图的过滤、**只换一个扩展**的热重载、装 zip 与远端。
 
 ## 7. 本期结转
 
-1. **扩展 API 的完整面**（DF-1002/1003/1005 之后）：现在扩展能**读**（工作区的根、一个文件的内容、编辑器里打开的文件）、能**改**（替换当前文件的选区、移动光标、写一个没开着的文件、**改别的文件里的文本**——开着就改那个标签的缓冲区、没开着就写盘）、能**执行一条命令**、能**说两句话**；还差**侧边栏视图**、**菜单贡献**。
+1. **扩展 API 的完整面**（DF-1002/1003/1005/1006 之后）：现在扩展能**读**（工作区的根、一个文件的内容、编辑器里打开的文件）、能**改**（替换当前文件的选区、移动光标、写一个没开着的文件、**改别的文件里的文本**——开着就改那个标签的缓冲区、没开着就写盘）、能**执行一条命令**、能**说两句话**、能**占一块自己的地方**（侧边栏里一个自己的视图）；还差**菜单贡献**。
 2. ~~**扩展的安装与卸载**~~ —— **已补上（DF-1004）**：装（写路径 → 复制到扩展目录 → 命令进面板）、卸（挑一个 → **再说一遍要删哪个** → 回车才删 → 命令出面板）、重载（重扫 + 宿主重启）。**还差**：装 zip、装远端与扩展市场、覆盖已装的扩展、扩展的依赖与版本冲突。
 3. **`activationEvents` 的完整语义**：这一版只在命令被按下时加载扩展；`onLanguage`、`onView`、`onStartup` 等没有。事件会传给宿主，但编辑器不据此加载。
 4. **扩展的热重载与调试**：现在有「重新加载扩展」，但它是**全部重启**（宿主被关掉另起一个）；**只换一个扩展**的重载没有，扩展的调试也没有。
 5. **窗口级验收**：扩展命令在面板里的样子、按下去之后的反馈、**装上去的扩展在面板里看得见**，都还没有窗口级的证据。
 6. **宿主的重启与看护**：宿主自己退了，现在只是状态栏说一句；没有「再起一个」。
+7. **扩展改文件这一层还差三件（DF-1005 的边界）**：**权限与审批**（扩展让编辑器改文件，现在没有这一层——**改当前文件与改别的文件都一样直接改**）；**改没开着的文件的改动撤销不回来**（跟 LSP 给关着的文件改名是同一个取舍，状态栏会明说，但**没有撤销的入口**）；**扩展读别的文件时读到的是整个文本**（不是结构、不是一段范围）。
+8. **视图这一层还差四件（DF-1006 的边界）**：**视图的内容是编辑器画的行**，扩展**不能画图、不能定样式**；**视图不能刷新自己**（没有 `refresh` 这个 API，扩展只能整份替换）；**视图不能放在别的容器里**（只有 `sidebar` 一个容器）；**扩展不能往别人的视图里放东西**（视图 id 判重，但没做「谁 owns 谁」的检查）。

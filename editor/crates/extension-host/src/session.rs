@@ -189,6 +189,28 @@ impl HostSession {
         Ok(())
     }
 
+    /// Asks the host to load an extension, without running anything of it.
+    ///
+    /// A **view** of an extension is filled by the extension itself: the
+    /// editor asks for the extension to be loaded, and the extension puts its
+    /// rows in the view. Loading an extension that is loaded already is not a
+    /// mistake: the host is not asked twice.
+    pub fn load(&mut self, extension: &LoadedExtension) -> Result<(), String> {
+        if self.activated.contains(&extension.id) || self.activating.contains_key(&extension.id) {
+            return Ok(());
+        }
+        let id = self
+            .client
+            .request(
+                protocol::ACTIVATE,
+                protocol::activate_params(&extension.id, &extension.folder, &extension.main),
+            )
+            .map_err(|error| format!("扩展 {} 加载不了：{error}", extension.id))?;
+        self.activating.insert(extension.id.clone(), id);
+        self.waiting.insert(id, Subject::Activate(extension.id.clone()));
+        Ok(())
+    }
+
     /// Asks the host to run a command.
     fn send_execute(&mut self, command: &str) -> Result<(), String> {
         let id = self

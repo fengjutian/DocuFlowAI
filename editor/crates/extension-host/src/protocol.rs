@@ -47,6 +47,11 @@ pub const WRITE_FILE: &str = "workspace/writeFile";
 /// changed by `REPLACE_SELECTION`, and a file that is not open is changed by
 /// `WRITE_FILE`.
 pub const EDIT_FILE: &str = "workspace/editFile";
+/// The method the host uses to put rows into a view of the side bar.
+///
+/// The rows are the whole content of the view: a call replaces what was
+/// there, it does not add to it.
+pub const SET_VIEW_ITEMS: &str = "view/setItems";
 /// The method that asks the host to stop.
 pub const SHUTDOWN: &str = "shutdown";
 /// The notification the host sends for its own log.

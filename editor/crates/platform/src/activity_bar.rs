@@ -69,25 +69,77 @@ impl Activity {
         }
     }
 
-    /// Which one it is, counting from zero.
-    pub fn index(self) -> usize {
+    /// The id of it, the way it is written down.
+    pub fn id(self) -> &'static str {
         match self {
-            Activity::Files => 0,
-            Activity::Search => 1,
-            Activity::SourceControl => 2,
-            Activity::Debug => 3,
-            Activity::Extensions => 4,
+            Activity::Files => "files",
+            Activity::Search => "search",
+            Activity::SourceControl => "sourceControl",
+            Activity::Debug => "debug",
+            Activity::Extensions => "extensions",
         }
     }
 
-    /// The activity that comes after it, going round to the first one.
-    pub fn next(self) -> Activity {
-        Activity::ALL[(self.index() + 1) % Activity::ALL.len()]
+    /// The sections of the side bar that belong to the editor.
+    pub fn sections() -> Vec<Section> {
+        Activity::ALL.iter().map(|one| Section::Builtin(*one)).collect()
+    }
+}
+
+/// One thing the side bar can show.
+///
+/// The editor has sections of its own, and an extension may add one of its
+/// own: a **view**. The two are told apart by the thing itself, so that a
+/// section can be named, drawn and picked without knowing where it came from.
+#[derive(Clone, Debug)]
+pub enum Section {
+    /// One of the editor's own.
+    Builtin(Activity),
+    /// A view that an extension added.
+    ///
+    /// The id says **which** view it is; the name is what the person reads.
+    /// Two sections with one id are one section, whatever their names say.
+    View {
+        /// The id of the view.
+        id: String,
+        /// The name the person reads above it.
+        name: String,
+    },
+}
+
+impl Section {
+    /// The identity of the section: the id of the view, or the activity.
+    pub fn id(&self) -> String {
+        match self {
+            Section::Builtin(activity) => activity.id().to_owned(),
+            Section::View { id, .. } => id.clone(),
+        }
     }
 
-    /// The activity that comes before it, going round to the last one.
-    pub fn previous(self) -> Activity {
-        Activity::ALL[(self.index() + Activity::ALL.len() - 1) % Activity::ALL.len()]
+    /// The name the person reads.
+    pub fn label(&self) -> &str {
+        match self {
+            Section::Builtin(activity) => activity.label(),
+            Section::View { name, .. } => name,
+        }
+    }
+}
+
+/// Two sections are one section when they say the same id.
+///
+/// The name of a view is what the person reads, not what the view **is**: two
+/// sections with one id are one section, and the names may differ.
+impl PartialEq for Section {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+
+impl Eq for Section {}
+
+impl std::hash::Hash for Section {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id().hash(state);
     }
 }
 
@@ -107,12 +159,14 @@ pub struct Badges {
 
 impl Badges {
     /// The number that is drawn on the activity, if there is one.
-    pub fn of(&self, activity: Activity) -> Option<usize> {
-        let count = match activity {
-            Activity::Search => self.search,
-            Activity::SourceControl => self.source_control,
-            Activity::Debug => self.debug,
-            Activity::Files | Activity::Extensions => 0,
+    pub fn of(&self, section: &Section) -> Option<usize> {
+        let count = match section {
+            Section::Builtin(Activity::Search) => self.search,
+            Section::Builtin(Activity::SourceControl) => self.source_control,
+            Section::Builtin(Activity::Debug) => self.debug,
+            Section::Builtin(Activity::Files) | Section::Builtin(Activity::Extensions) => 0,
+            // A view of an extension has no number of its own yet.
+            Section::View { .. } => 0,
         };
         (count > 0).then_some(count)
     }
@@ -122,10 +176,10 @@ impl Badges {
 ///
 /// The section is a state: switching to another one and back again leaves
 /// the content of the section as it was.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SideBar {
     /// The section that is on screen.
-    pub section: Activity,
+    pub section: Section,
     /// Whether the side bar is shown.
     pub open: bool,
 }
@@ -133,7 +187,7 @@ pub struct SideBar {
 impl Default for SideBar {
     fn default() -> Self {
         SideBar {
-            section: Activity::Files,
+            section: Section::Builtin(Activity::Files),
             open: true,
         }
     }
@@ -144,18 +198,18 @@ impl SideBar {
     ///
     /// Picking the activity that is on screen hides the side bar; picking
     /// another one shows that one. This is the way VS Code does it.
-    pub fn pick(&mut self, activity: Activity) {
-        if self.open && self.section == activity {
+    pub fn pick(&mut self, section: Section) {
+        if self.open && self.section == section {
             self.open = false;
             return;
         }
-        self.section = activity;
+        self.section = section;
         self.open = true;
     }
 
     /// Shows the section, whether it is shown already or not.
-    pub fn show(&mut self, activity: Activity) {
-        self.section = activity;
+    pub fn show(&mut self, section: Section) {
+        self.section = section;
         self.open = true;
     }
 
@@ -169,17 +223,43 @@ impl SideBar {
         self.open
     }
 
-    /// The activity that is on screen, if the side bar is shown.
-    pub fn selected(&self) -> Option<Activity> {
-        self.open.then_some(self.section)
+    /// The section that is on screen, if the side bar is shown.
+    pub fn selected(&self) -> Option<&Section> {
+        self.open.then_some(&self.section)
+    }
+
+    /// The section after this one, going round to the first one.
+    ///
+    /// The list is the one that is on screen: the editor's own sections and
+    /// the views the extensions added. A section that is not in the list any
+    /// more (an extension was taken away) falls back to the first one.
+    pub fn next(&self, sections: &[Section]) -> Section {
+        if sections.is_empty() {
+            return self.section.clone();
+        }
+        match sections.iter().position(|one| one == &self.section) {
+            Some(index) => sections[(index + 1) % sections.len()].clone(),
+            None => sections[0].clone(),
+        }
+    }
+
+    /// The section before this one, going round to the last one.
+    pub fn previous(&self, sections: &[Section]) -> Section {
+        if sections.is_empty() {
+            return self.section.clone();
+        }
+        match sections.iter().position(|one| one == &self.section) {
+            Some(index) => sections[(index + sections.len() - 1) % sections.len()].clone(),
+            None => sections[sections.len() - 1].clone(),
+        }
     }
 }
 
 /// One activity on the bar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActivityItem {
-    /// Which activity it is.
-    pub activity: Activity,
+    /// Which section it is.
+    pub section: Section,
     /// The number that is drawn on the icon, if there is one.
     pub badge: Option<usize>,
     /// Whether this is the activity that is on screen.
@@ -198,16 +278,26 @@ pub struct ActivityBar {
 impl ActivityBar {
     /// Works out where every activity is drawn.
     ///
-    /// `selected` is the activity that is on screen. When the side bar is
+    /// `selected` is the section that is on screen. When the side bar is
     /// hidden there is none, and no activity is picked.
-    pub fn layout(bar: Rect, selected: Option<Activity>, badges: &Badges) -> ActivityBar {
-        let items = Activity::ALL
+    ///
+    /// The **views** are the sections the extensions added: they come after
+    /// the editor's own, in the order the extensions were found.
+    pub fn layout(
+        bar: Rect,
+        selected: Option<&Section>,
+        badges: &Badges,
+        views: &[Section],
+    ) -> ActivityBar {
+        let mut all = Activity::sections();
+        all.extend(views.iter().cloned());
+        let items = all
             .iter()
             .enumerate()
-            .map(|(index, activity)| ActivityItem {
-                activity: *activity,
-                badge: badges.of(*activity),
-                selected: selected == Some(*activity),
+            .map(|(index, section)| ActivityItem {
+                section: section.clone(),
+                badge: badges.of(section),
+                selected: selected == Some(section),
                 rect: Rect::new(
                     bar.origin.x,
                     bar.origin.y + index as f32 * ITEM_HEIGHT,
@@ -219,12 +309,12 @@ impl ActivityBar {
         ActivityBar { items }
     }
 
-    /// The activity that was clicked, if one was.
-    pub fn hit(&self, point: Point) -> Option<Activity> {
+    /// The section that was clicked, if one was.
+    pub fn hit(&self, point: Point) -> Option<Section> {
         self.items
             .iter()
             .find(|item| item.rect.contains(point))
-            .map(|item| item.activity)
+            .map(|item| item.section.clone())
     }
 }
 
@@ -262,7 +352,7 @@ pub fn draw(scene: &mut FrameScene, viewport: Rect, bar: Rect, items: &[Activity
             ICON_SIZE,
             ICON_SIZE,
         );
-        draw_icon(scene, viewport, item.activity, icon, color);
+        draw_icon(scene, viewport, &item.section, icon, color);
         if let Some(count) = item.badge {
             draw_badge(scene, viewport, item.rect, count);
         }
@@ -273,24 +363,28 @@ pub fn draw(scene: &mut FrameScene, viewport: Rect, bar: Rect, items: &[Activity
 fn draw_icon(
     scene: &mut FrameScene,
     viewport: Rect,
-    activity: Activity,
+    section: &Section,
     icon: Rect,
     color: Color,
 ) {
-    icons::draw(scene, viewport, icon, icon_of(activity), color);
+    icons::draw(scene, viewport, icon, icon_of(section), color);
 }
 
 /// The glyph of an activity in the icon font.
 ///
 /// The names are the ones Codicons gives them: the file tree is `files`, the
 /// debugger is `debug-alt` (the bug with a play mark on it).
-fn icon_of(activity: Activity) -> icons::Icon {
-    match activity {
-        Activity::Files => icons::Icon::Files,
-        Activity::Search => icons::Icon::Search,
-        Activity::SourceControl => icons::Icon::SourceControl,
-        Activity::Debug => icons::Icon::Debug,
-        Activity::Extensions => icons::Icon::Extensions,
+///
+/// An extension cannot bring an icon of its own yet, so a view of an
+/// extension gets the icon of the extensions: it says that this one belongs
+/// to an extension.
+fn icon_of(section: &Section) -> icons::Icon {
+    match section {
+        Section::Builtin(Activity::Files) => icons::Icon::Files,
+        Section::Builtin(Activity::Search) => icons::Icon::Search,
+        Section::Builtin(Activity::SourceControl) => icons::Icon::SourceControl,
+        Section::Builtin(Activity::Debug) => icons::Icon::Debug,
+        Section::Builtin(Activity::Extensions) | Section::View { .. } => icons::Icon::Extensions,
     }
 }
 
@@ -329,22 +423,35 @@ mod tests {
         Rect::new(0.0, 0.0, 48.0, 800.0)
     }
 
+    /// A view an extension added.
+    fn a_view(id: &str, name: &str) -> Section {
+        Section::View {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    /// The bar with nothing but the editor's own sections.
+    fn the_bar() -> ActivityBar {
+        ActivityBar::layout(bar(), None, &Badges::default(), &[])
+    }
+
     #[test]
     fn the_bar_has_five_activities_in_the_order_they_are_drawn() {
-        let items = ActivityBar::layout(bar(), None, &Badges::default());
-        let activities: Vec<Activity> = items.items.iter().map(|item| item.activity).collect();
-        assert_eq!(activities, vec![
-            Activity::Files,
-            Activity::Search,
-            Activity::SourceControl,
-            Activity::Debug,
-            Activity::Extensions,
+        let items = the_bar();
+        let sections: Vec<Section> = items.items.iter().map(|item| item.section.clone()).collect();
+        assert_eq!(sections, vec![
+            Section::Builtin(Activity::Files),
+            Section::Builtin(Activity::Search),
+            Section::Builtin(Activity::SourceControl),
+            Section::Builtin(Activity::Debug),
+            Section::Builtin(Activity::Extensions),
         ]);
     }
 
     #[test]
     fn the_activities_are_stacked_one_under_the_other() {
-        let items = ActivityBar::layout(bar(), None, &Badges::default());
+        let items = the_bar();
         assert_eq!(items.items[0].rect.origin.y, 0.0);
         assert_eq!(items.items[1].rect.origin.y, ITEM_HEIGHT);
         assert_eq!(items.items[4].rect.origin.y, 4.0 * ITEM_HEIGHT);
@@ -356,14 +463,14 @@ mod tests {
 
     #[test]
     fn the_activity_that_was_clicked_is_the_one_under_the_point() {
-        let items = ActivityBar::layout(bar(), None, &Badges::default());
+        let items = the_bar();
         assert_eq!(
             items.hit(Point { x: 24.0, y: 10.0 }),
-            Some(Activity::Files)
+            Some(Section::Builtin(Activity::Files))
         );
         assert_eq!(
             items.hit(Point { x: 24.0, y: 60.0 }),
-            Some(Activity::Search)
+            Some(Section::Builtin(Activity::Search))
         );
         assert_eq!(items.hit(Point { x: 24.0, y: 500.0 }), None);
         assert_eq!(items.hit(Point { x: 100.0, y: 10.0 }), None);
@@ -371,14 +478,19 @@ mod tests {
 
     #[test]
     fn the_activity_that_is_on_screen_is_marked() {
-        let items = ActivityBar::layout(bar(), Some(Activity::Debug), &Badges::default());
+        let items = ActivityBar::layout(
+            bar(),
+            Some(&Section::Builtin(Activity::Debug)),
+            &Badges::default(),
+            &[],
+        );
         assert!(items.items[3].selected);
         assert!(!items.items[0].selected);
     }
 
     #[test]
     fn a_hidden_side_bar_has_no_activity_on_screen() {
-        let items = ActivityBar::layout(bar(), None, &Badges::default());
+        let items = the_bar();
         assert!(items.items.iter().all(|item| !item.selected));
     }
 
@@ -389,7 +501,7 @@ mod tests {
             source_control: 12,
             debug: 0,
         };
-        let items = ActivityBar::layout(bar(), None, &badges);
+        let items = ActivityBar::layout(bar(), None, &badges, &[]);
         assert_eq!(items.items[1].badge, Some(3));
         assert_eq!(items.items[2].badge, Some(12));
         // A section with nothing in it has no badge: a zero says nothing.
@@ -399,32 +511,48 @@ mod tests {
 
     #[test]
     fn the_keyboard_can_walk_through_the_activities() {
-        assert_eq!(Activity::Files.next(), Activity::Search);
-        assert_eq!(Activity::Search.next(), Activity::SourceControl);
-        assert_eq!(Activity::Extensions.next(), Activity::Files);
-        assert_eq!(Activity::Files.previous(), Activity::Extensions);
-        assert_eq!(Activity::Debug.previous(), Activity::SourceControl);
+        let mut side = SideBar::default();
+        let sections = Activity::sections();
+        // The walk is the caller's: `next` says which one comes next, and
+        // the caller shows it.
+        assert_eq!(side.next(&sections), Section::Builtin(Activity::Search));
+        side.show(Section::Builtin(Activity::Search));
+        assert_eq!(
+            side.next(&sections),
+            Section::Builtin(Activity::SourceControl)
+        );
+        side.show(Section::Builtin(Activity::Extensions));
+        assert_eq!(side.next(&sections), Section::Builtin(Activity::Files));
+        assert_eq!(
+            side.previous(&sections),
+            Section::Builtin(Activity::Debug)
+        );
+        side.show(Section::Builtin(Activity::Debug));
+        assert_eq!(
+            side.previous(&sections),
+            Section::Builtin(Activity::SourceControl)
+        );
     }
 
     #[test]
     fn the_side_bar_starts_with_the_files_of_the_project() {
         let side = SideBar::default();
         assert!(side.is_open());
-        assert_eq!(side.selected(), Some(Activity::Files));
+        assert_eq!(side.selected(), Some(&Section::Builtin(Activity::Files)));
     }
 
     #[test]
     fn picking_an_activity_shows_its_section() {
         let mut side = SideBar::default();
-        side.pick(Activity::Debug);
+        side.pick(Section::Builtin(Activity::Debug));
         assert!(side.is_open());
-        assert_eq!(side.selected(), Some(Activity::Debug));
+        assert_eq!(side.selected(), Some(&Section::Builtin(Activity::Debug)));
     }
 
     #[test]
     fn picking_the_same_activity_again_hides_the_side_bar() {
         let mut side = SideBar::default();
-        side.pick(Activity::Files);
+        side.pick(Section::Builtin(Activity::Files));
         assert!(!side.is_open());
         assert_eq!(side.selected(), None);
     }
@@ -432,13 +560,13 @@ mod tests {
     #[test]
     fn the_section_is_a_state_and_stays_what_it_was() {
         let mut side = SideBar::default();
-        side.pick(Activity::Search);
-        side.pick(Activity::Debug);
+        side.pick(Section::Builtin(Activity::Search));
+        side.pick(Section::Builtin(Activity::Debug));
         // The side bar was hidden and shown again: the section it shows is
         // the one that was picked last.
-        assert_eq!(side.selected(), Some(Activity::Debug));
-        side.pick(Activity::Debug);
-        assert_eq!(side.section, Activity::Debug);
+        assert_eq!(side.selected(), Some(&Section::Builtin(Activity::Debug)));
+        side.pick(Section::Builtin(Activity::Debug));
+        assert_eq!(side.section, Section::Builtin(Activity::Debug));
     }
 
     #[test]
@@ -446,8 +574,55 @@ mod tests {
         let mut side = SideBar::default();
         side.hide();
         assert!(!side.is_open());
-        side.show(Activity::Extensions);
+        side.show(Section::Builtin(Activity::Extensions));
         assert!(side.is_open());
-        assert_eq!(side.selected(), Some(Activity::Extensions));
+        assert_eq!(side.selected(), Some(&Section::Builtin(Activity::Extensions)));
+    }
+
+    #[test]
+    fn the_view_of_an_extension_is_on_the_bar_after_the_own_ones() {
+        let view = a_view("one.panel", "我的面板");
+        let items = ActivityBar::layout(bar(), None, &Badges::default(), std::slice::from_ref(&view));
+        assert_eq!(items.items.len(), 6);
+        assert_eq!(items.items[5].section, view);
+        // It is drawn below the five of the editor.
+        assert_eq!(items.items[5].rect.origin.y, 5.0 * ITEM_HEIGHT);
+    }
+
+    #[test]
+    fn the_view_of_an_extension_can_be_clicked() {
+        let view = a_view("one.panel", "我的面板");
+        let items = ActivityBar::layout(bar(), None, &Badges::default(), std::slice::from_ref(&view));
+        assert_eq!(items.hit(Point { x: 24.0, y: 5.0 * ITEM_HEIGHT + 10.0 }), Some(view));
+    }
+
+    #[test]
+    fn two_views_with_one_id_are_one_section() {
+        let one = a_view("one.panel", "第一个名字");
+        let another = a_view("one.panel", "第二个名字");
+        assert_eq!(one, another);
+        // The name is what the person reads; the id is what the view **is**.
+        assert_eq!(one.label(), "第一个名字");
+        assert_eq!(another.label(), "第二个名字");
+    }
+
+    #[test]
+    fn the_keyboard_walks_into_the_view_of_an_extension() {
+        let view = a_view("one.panel", "我的面板");
+        let mut sections = Activity::sections();
+        sections.push(view.clone());
+        let mut side = SideBar::default();
+        side.show(Section::Builtin(Activity::Extensions));
+        assert_eq!(side.next(&sections), view);
+        side.show(view);
+        assert_eq!(side.next(&sections), Section::Builtin(Activity::Files));
+    }
+
+    #[test]
+    fn a_section_that_is_gone_falls_back_to_the_first_one() {
+        let mut side = SideBar::default();
+        side.show(a_view("gone.panel", "走了的视图"));
+        let sections = Activity::sections();
+        assert_eq!(side.next(&sections), Section::Builtin(Activity::Files));
     }
 }

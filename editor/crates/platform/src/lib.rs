@@ -84,7 +84,7 @@ use editor_view::{
     BodyOverlay, EditorView, FindOverlay, MarkSeverity, RendererMeasurer,
 };
 use extension_box::ExtensionBox;
-use activity_bar::{Activity, Badges, SideBar};
+use activity_bar::{Activity, Badges, Section, SideBar};
 use find::{FindBar, FindField};
 use git::{GitAsking, GitBox, GitPanel, GitStatus, GitView};
 use groups::Groups;
@@ -326,6 +326,17 @@ pub struct NativeApplication {
     /// The list is what the panel shows and what the command route reads:
     /// a command that belongs to an extension is run by the host.
     extension_commands: Vec<extension_host::ExtensionCommand>,
+    /// The views the extensions add to the side bar.
+    ///
+    /// A view is a section of the side bar that belongs to an extension: the
+    /// extension puts its own rows in it. The list is what the activity bar
+    /// draws and what the side bar shows.
+    extension_views: Vec<extension_host::ExtensionView>,
+    /// The rows of every view, by the id of the view.
+    ///
+    /// The rows are what the extension last put in the view: they stay until
+    /// the extension puts others there, or until the host is started again.
+    extension_view_items: std::collections::HashMap<String, Vec<extension_host::ViewItem>>,
     /// The box that asks for the folder of the extension to install.
     ///
     /// The path is a text, so the box is the one that asks for a name.
@@ -865,6 +876,8 @@ impl NativeApplication {
             extension_host_program: extension_host::HostProgram::from_env(),
             extension_host_problem: None,
             extension_commands: Vec::new(),
+            extension_views: Vec::new(),
+            extension_view_items: std::collections::HashMap::new(),
             extension_box: None,
             extension_pick_box: None,
             add_folder_box: None,
@@ -2003,6 +2016,46 @@ impl NativeApplication {
             self.status = Some(format!("扩展的命令没有进命令表：{refusal}"));
             self.note(refusal);
         }
+        self.refresh_extension_views();
+    }
+
+    /// Puts the views of the extensions into the side bar.
+    ///
+    /// A view is a section of the side bar that belongs to an extension: the
+    /// extension puts its own rows in it. The list is worked out again every
+    /// time, so **an extension that was taken away takes its view with it** —
+    /// and the rows of a view that is gone are of no use any more.
+    ///
+    /// A view that was refused is **said out loud**: a view that is not there
+    /// is a view the person cannot get to.
+    fn refresh_extension_views(&mut self) {
+        let views = extension_host::views_of(&self.extensions);
+        self.extension_view_items
+            .retain(|id, _| views.views.iter().any(|view| &view.id == id));
+        self.extension_views = views.views;
+        if let Some(refusal) = views.refusals.first() {
+            self.status = Some(format!("扩展的视图没有装上：{refusal}"));
+            self.note(refusal);
+        }
+    }
+
+    /// The sections of the side bar: the editor's own, and the views the
+    /// extensions added.
+    fn the_sections(&self) -> Vec<Section> {
+        let mut sections = Activity::sections();
+        sections.extend(self.the_view_sections());
+        sections
+    }
+
+    /// The views the extensions added, as sections of the side bar.
+    fn the_view_sections(&self) -> Vec<Section> {
+        self.extension_views
+            .iter()
+            .map(|view| Section::View {
+                id: view.id.clone(),
+                name: view.name.clone(),
+            })
+            .collect()
     }
 
     /// Switches an extension on or off, and remembers it.
@@ -2154,10 +2207,16 @@ impl NativeApplication {
     /// The host that is running is shut down first: two hosts at once would
     /// both load the extensions, and only one of them would be the one the
     /// commands are sent to.
+    ///
+    /// The rows of the views are **thrown away**: they came from the host
+    /// that is going away, and the new host has not put anything there yet.
+    /// A view that shows rows of a host that is gone shows rows that are not
+    /// true any more.
     fn restart_the_extension_host(&mut self) {
         if let Some(session) = self.extension_host.take() {
             session.shutdown();
         }
+        self.extension_view_items.clear();
         self.extension_host_problem = None;
         self.start_extension_host();
     }
@@ -2990,23 +3049,83 @@ impl NativeApplication {
                 let id = id.clone();
                 self.toggle_extension(&id);
             }
+            SideBarAction::RunCommand(id) => {
+                let id = id.clone();
+                self.run_the_command_of_a_row(&id);
+            }
+            SideBarAction::NoCommand => {
+                // A row that has no command says so: a row that is pressed and
+                // nothing happens is the one thing that must not be.
+                self.status = Some("这一行没有命令".to_owned());
+            }
         }
+    }
+
+    /// Runs the command of a row of a view.
+    ///
+    /// The command of a row is the command of the editor: it may belong to an
+    /// extension, and then the host runs it.
+    fn run_the_command_of_a_row(&mut self, id: &str) {
+        if self.commands.get(id).is_none() {
+            self.status = Some(format!("没有这条命令：{id}"));
+            self.note(&format!("没有这条命令：{id}"));
+            return;
+        }
+        self.run_named_command(id);
     }
 
     /// Shows the section of the activity that was clicked.
     ///
     /// Clicking the activity that is on screen hides the side bar, the way
     /// VS Code does it.
+    ///
+    /// A view of an extension is **asked for its extension**: a view that has
+    /// nothing in it is a view whose extension was never loaded.
     fn press_activity_bar(&mut self, point: Point, layout: &WindowLayout) {
+        let views = self.the_view_sections();
         let bar = activity_bar::ActivityBar::layout(
             layout.activity_bar,
             self.sidebar.selected(),
             &self.badges(),
+            &views,
         );
-        let Some(activity) = bar.hit(point) else {
+        let Some(section) = bar.hit(point) else {
             return;
         };
-        self.sidebar.pick(activity);
+        self.sidebar.pick(section.clone());
+        if let Section::View { id, .. } = section {
+            self.load_the_extension_of_the_view(&id);
+        }
+    }
+
+    /// Asks the host to load the extension that owns a view.
+    ///
+    /// A view is filled by the extension itself: until it is loaded, the view
+    /// has nothing in it.
+    fn load_the_extension_of_the_view(&mut self, view_id: &str) {
+        let Some(view) = self
+            .extension_views
+            .iter()
+            .find(|view| view.id == view_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(extension) = extension_host::loaded_of(&self.extensions, &view.extension_id) else {
+            self.status = Some(format!("视图 {view_id} 没有程序，放不出东西来"));
+            return;
+        };
+        let Some(session) = self.extension_host.as_mut() else {
+            self.status = Some(format!("视图 {view_id} 没有宿主，放不出东西来"));
+            return;
+        };
+        match session.load(&extension) {
+            Ok(()) => self.status = Some(format!("视图 {view_id}：正在装 {}", view.extension)),
+            Err(reason) => {
+                self.status = Some(format!("视图 {view_id} 的扩展装不上：{reason}"));
+                self.note(&format!("视图 {view_id} 的扩展装不上：{reason}"));
+            }
+        }
     }
 
     /// Jumps to the place of the path that was clicked.
@@ -3043,7 +3162,7 @@ impl NativeApplication {
         // The folder of the path: the tree of files goes there, and the side
         // bar shows it. The workspace that was open let go of the tree: the
         // tree is that folder now, not the folders of the workspace.
-        self.sidebar.show(Activity::Files);
+        self.sidebar.show(Section::Builtin(Activity::Files));
         self.tree = Some(FileForest::single(crumb.path.clone()));
         self.open_workspace = None;
         // The workspace let go of the settings as well: the size of the text
@@ -4573,20 +4692,25 @@ impl NativeApplication {
                 true
             }
             Key::Named(NamedKey::ArrowUp) => {
-                let section = self.sidebar.section.previous();
-                self.sidebar.show(section);
+                let sections = self.the_sections();
+                let section = self.sidebar.previous(&sections);
+                self.sidebar.show(section.clone());
                 self.status = Some(format!("分区：{}", section.label()));
                 true
             }
             Key::Named(NamedKey::ArrowDown) => {
-                let section = self.sidebar.section.next();
-                self.sidebar.show(section);
+                let sections = self.the_sections();
+                let section = self.sidebar.next(&sections);
+                self.sidebar.show(section.clone());
                 self.status = Some(format!("分区：{}", section.label()));
                 true
             }
             Key::Named(NamedKey::Enter) => {
-                let section = self.sidebar.section;
-                self.sidebar.pick(section);
+                let section = self.sidebar.section.clone();
+                self.sidebar.pick(section.clone());
+                if let Section::View { id, .. } = &section {
+                    self.load_the_extension_of_the_view(id);
+                }
                 self.status = Some(if self.sidebar.is_open() {
                     format!("分区：{}", section.label())
                 } else {
@@ -4605,7 +4729,7 @@ impl NativeApplication {
     /// Gives the keyboard to the activity bar.
     fn focus_the_activity_bar(&mut self) {
         self.activity_focus = true;
-        self.sidebar.show(Activity::Files);
+        self.sidebar.show(Section::Builtin(Activity::Files));
         self.status = Some("活动栏：↑↓ 换分区，Enter 选中，Esc 回到正文".to_owned());
     }
 
@@ -5631,8 +5755,8 @@ impl NativeApplication {
     /// open: then the title is the name of the workspace, so that the person
     /// sees which project the files belong to.
     fn sidebar_title(&self) -> String {
-        match (self.open_workspace.as_ref(), self.sidebar.section) {
-            (Some(workspace), Activity::Files) => workspace.name.clone(),
+        match (self.open_workspace.as_ref(), &self.sidebar.section) {
+            (Some(workspace), Section::Builtin(Activity::Files)) => workspace.name.clone(),
             _ => self.sidebar.section.label().to_owned(),
         }
     }
@@ -5642,15 +5766,15 @@ impl NativeApplication {
     /// Every section shows what belongs to it. A section that has nothing to
     /// show says why: an empty panel is a panel that looks broken.
     fn sidebar_rows(&self, panel: Rect) -> Vec<SideBarRow> {
-        match self.sidebar.section {
-            Activity::Files => match self.tree.as_ref() {
+        match &self.sidebar.section {
+            Section::Builtin(Activity::Files) => match self.tree.as_ref() {
                 Some(tree) => sidebar::tree_rows(tree.nodes(), panel),
                 None => sidebar::list_rows(panel, vec![sidebar::Row::text(
                     "没有工程",
                     "打开一个文件夹，里面才有文件",
                 )]),
             },
-            Activity::Search => {
+            Section::Builtin(Activity::Search) => {
                 if self.search_hits.is_empty() {
                     return sidebar::list_rows(panel, vec![sidebar::Row::text(
                         "还没有搜过",
@@ -5680,7 +5804,7 @@ impl NativeApplication {
                     .collect();
                 sidebar::list_rows(panel, rows)
             }
-            Activity::SourceControl => match self.source_control.as_ref() {
+            Section::Builtin(Activity::SourceControl) => match self.source_control.as_ref() {
                 Some(status) => {
                     let rows = status
                         .entries
@@ -5702,7 +5826,7 @@ impl NativeApplication {
                     "Ctrl+Shift+G 问 git 要改动",
                 )]),
             },
-            Activity::Debug => {
+            Section::Builtin(Activity::Debug) => {
                 let mut rows = vec![sidebar::Row::text(
                     self.debug
                         .as_ref()
@@ -5738,7 +5862,7 @@ impl NativeApplication {
                 }
                 sidebar::list_rows(panel, rows)
             }
-            Activity::Extensions => {
+            Section::Builtin(Activity::Extensions) => {
                 if self.extensions.is_empty() {
                     let detail = match self.extension_errors.first() {
                         Some(error) => error.clone(),
@@ -5752,23 +5876,79 @@ impl NativeApplication {
                 let rows = self
                     .extensions
                     .iter()
-                    .map(|installed| sidebar::Row {
-                        title: installed.manifest.display_name.clone(),
-                        detail: format!(
-                            "{} · {}",
-                            installed.manifest.version,
-                            if installed.enabled { "开着" } else { "停用" }
-                        ),
-                        depth: 0,
-                        directory: false,
-                        expanded: false,
-                        action: SideBarAction::ToggleExtension(installed.manifest.id()),
-                        rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                    .map(|installed| {
+                        // An extension that brings views says so: the person
+                        // has to be able to find the view of the extension.
+                        let views = self
+                            .extension_views
+                            .iter()
+                            .filter(|view| view.extension_id == installed.manifest.id())
+                            .count();
+                        let state = if installed.enabled { "开着" } else { "停用" };
+                        let detail = if views > 0 {
+                            format!("{} · {state} · {views} 个视图", installed.manifest.version)
+                        } else {
+                            format!("{} · {state}", installed.manifest.version)
+                        };
+                        sidebar::Row {
+                            title: installed.manifest.display_name.clone(),
+                            detail,
+                            depth: 0,
+                            directory: false,
+                            expanded: false,
+                            action: SideBarAction::ToggleExtension(installed.manifest.id()),
+                            rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                        }
                     })
                     .collect();
                 sidebar::list_rows(panel, rows)
             }
+            Section::View { id, name } => self.rows_of_a_view(id, name, panel),
         }
+    }
+
+    /// The rows of a view of an extension.
+    ///
+    /// The rows are the ones the extension last put in the view: they stay
+    /// until the extension puts others there. A view that has nothing in it
+    /// **says why** — a panel that is empty looks broken.
+    fn rows_of_a_view(&self, id: &str, name: &str, panel: Rect) -> Vec<SideBarRow> {
+        let items = self.extension_view_items.get(id);
+        let Some(items) = items.filter(|items| !items.is_empty()) else {
+            // The view says **whose** view it is: a view of an extension that
+            // has not filled it yet is not a broken panel.
+            let owner = self
+                .extension_views
+                .iter()
+                .find(|one| one.id == id)
+                .map(|one| one.extension.clone())
+                .unwrap_or_default();
+            return sidebar::list_rows(
+                panel,
+                vec![sidebar::Row::text(
+                    "这个视图还没有内容",
+                    format!("{owner} 的视图 {name}：扩展还没有往里放东西"),
+                )],
+            );
+        };
+        let rows = items
+            .iter()
+            .map(|item| sidebar::Row {
+                title: item.title.clone(),
+                detail: item.detail.clone(),
+                depth: 0,
+                directory: false,
+                expanded: false,
+                // A row with a command runs it; a row without one says so when
+                // it is pressed.
+                action: match &item.command {
+                    Some(command) => SideBarAction::RunCommand(command.clone()),
+                    None => SideBarAction::NoCommand,
+                },
+                rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            })
+            .collect();
+        sidebar::list_rows(panel, rows)
     }
 
     /// Shows or hides the panel of the agent.
@@ -7665,7 +7845,7 @@ impl NativeApplication {
                     self.sidebar.hide();
                     self.status = Some("侧边栏收起来了".to_owned());
                 } else {
-                    self.sidebar.show(self.sidebar.section);
+                    self.sidebar.show(self.sidebar.section.clone());
                     self.status = Some("侧边栏打开了".to_owned());
                 }
             }
@@ -8680,8 +8860,34 @@ impl NativeApplication {
                 self.edit_a_file_for_the_host(Path::new(path), &edits)?;
                 Ok(serde_json::json!({ "ok": true }))
             }
+            "view/setItems" => {
+                self.set_the_items_of_a_view(params)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
             other => Err(format!("编辑器没有这个方法：{other}")),
         }
+    }
+
+    /// Puts the rows of a view where the host asked for them.
+    ///
+    /// The rows are the **whole** content of the view: a call replaces what
+    /// was there, it does not add to it.
+    ///
+    /// A view that is not there is **refused with the reason**: an extension
+    /// that puts rows in a view nobody has is an extension that is lost.
+    fn set_the_items_of_a_view(
+        &mut self,
+        params: &serde_json::Value,
+    ) -> Result<(), String> {
+        let view = extension_host::view_id_from(params)?;
+        if !self.extension_views.iter().any(|one| one.id == view) {
+            return Err(format!("没有这个视图：{view}"));
+        }
+        let items = extension_host::view_items_from(params)?;
+        let count = items.len();
+        self.extension_view_items.insert(view.clone(), items);
+        self.status = Some(format!("视图 {view} 放了 {count} 行"));
+        Ok(())
     }
 
     /// Changes the text of a file that the host of the extensions asked for.
@@ -9353,6 +9559,9 @@ impl ApplicationHandler for NativeApplication {
                     self.last_title = Some(title);
                 }
                 let badges = self.badges();
+                // The views of the extensions are sections of the side bar:
+                // they are drawn on the activity bar after the editor's own.
+                let extension_views = self.the_view_sections();
                 // The columns of the window: each of them shows a file of its
                 // own. They are worked out before the renderer is borrowed.
                 let columns = self.columns_of_the_window();
@@ -9385,10 +9594,11 @@ impl ApplicationHandler for NativeApplication {
                         agent: self.agent.as_ref(),
                         agent_error: self.agent_error.as_deref(),
                         status,
-                        sidebar: self.sidebar,
+                        sidebar: self.sidebar.clone(),
                         sidebar_title,
                         sidebar_rows: &sidebar_rows,
                         badges,
+                        extension_views: &extension_views,
                         find: self.find.as_ref(),
                         rename: self.rename_box.as_ref(),
                         completion: self.completion.as_ref(),
@@ -9561,6 +9771,10 @@ struct Chrome<'a> {
     sidebar_rows: &'a [SideBarRow],
     /// The numbers that are drawn on the activities.
     badges: Badges,
+    /// The views the extensions added, as sections of the side bar.
+    ///
+    /// They are drawn on the activity bar after the editor's own sections.
+    extension_views: &'a [Section],
     /// The find bar, when it is open.
     find: Option<&'a FindBar>,
     /// The box that asks for the new name, when it is open.
@@ -10105,6 +10319,7 @@ fn build_scene(
         layout.activity_bar,
         chrome.sidebar.selected(),
         &chrome.badges,
+        chrome.extension_views,
     );
     activity_bar::draw(&mut scene, viewport, layout.activity_bar, &bar.items);
     if chrome.sidebar.is_open() {
@@ -11502,7 +11717,7 @@ mod tests {
         // The second activity is the search.
         let point = Point { x: 24.0, y: 60.0 };
         app.press_activity_bar(point, &layout);
-        assert_eq!(app.sidebar.section, Activity::Search);
+        assert_eq!(app.sidebar.section, Section::Builtin(Activity::Search));
         assert!(app.sidebar.is_open(), "the side bar is shown");
     }
 
@@ -11532,9 +11747,9 @@ mod tests {
 
         app.modifiers = ModifiersState::default();
         assert!(app.handle_activity_key(&named(NamedKey::ArrowDown)));
-        assert_eq!(app.sidebar.section, Activity::Search);
+        assert_eq!(app.sidebar.section, Section::Builtin(Activity::Search));
         assert!(app.handle_activity_key(&named(NamedKey::ArrowUp)));
-        assert_eq!(app.sidebar.section, Activity::Files);
+        assert_eq!(app.sidebar.section, Section::Builtin(Activity::Files));
 
         // The keyboard goes back to the document.
         assert!(app.handle_activity_key(&named(NamedKey::Escape)));
@@ -12391,7 +12606,7 @@ mod tests {
         let uri = app.uri_of_the_open_file().expect("the file has an address");
         app.toggle_breakpoint();
         app.breakpoints.set_hit_count(&uri, 1, 3);
-        app.sidebar.section = activity_bar::Activity::Debug;
+        app.sidebar.section = Section::Builtin(activity_bar::Activity::Debug);
 
         let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
         let row = rows
@@ -16380,7 +16595,7 @@ mod tests {
         assert_eq!(app.extensions.len(), 1);
         assert!(app.extensions[0].enabled, "an extension is on by default");
 
-        app.sidebar.section = activity_bar::Activity::Extensions;
+        app.sidebar.section = Section::Builtin(activity_bar::Activity::Extensions);
         let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "One");
@@ -16415,7 +16630,7 @@ mod tests {
         let mut app = NativeApplication::new(None).expect("the application starts");
         app.extension_store_path = Some(directory.join("extensions.json"));
         app.load_extensions_from(Vec::new());
-        app.sidebar.section = activity_bar::Activity::Extensions;
+        app.sidebar.section = Section::Builtin(activity_bar::Activity::Extensions);
 
         let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
         assert_eq!(rows.len(), 1);
@@ -16436,7 +16651,7 @@ mod tests {
 
         let mut app = NativeApplication::new(None).expect("the application starts");
         app.load_extensions_from(vec![extensions::project_folder(&directory)]);
-        app.sidebar.section = activity_bar::Activity::Extensions;
+        app.sidebar.section = Section::Builtin(activity_bar::Activity::Extensions);
 
         let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
         assert_eq!(rows.len(), 1, "the empty list is one row");
@@ -17191,5 +17406,300 @@ mod tests {
         };
         app.activate_tab_at(point, &strip);
         assert_eq!(app.tabs.len(), before - 1, "the tab was closed");
+    }
+
+    // ---- DF-1006: the extension has a view of its own.
+
+    /// A project with one extension that brings a view of its own.
+    ///
+    /// The extension has a program when `with_main` is asked for: a view of
+    /// an extension without a program could never be filled.
+    fn a_project_with_an_extension_that_has_a_view(name: &str, with_main: bool) -> PathBuf {
+        let directory = scratch_dir(name);
+        let extension = extensions::project_folder(&directory).join("one");
+        fs::create_dir_all(&extension).expect("the folder is made");
+        let main = if with_main {
+            r#""main": "./main.js","#
+        } else {
+            ""
+        };
+        fs::write(
+            extension.join("extension.json"),
+            format!(
+                r#"{{ "name": "one", "displayName": "One", "version": "1.0.0",
+                     "engines": {{ "codeweaver": ">=0.10.0" }},{main}
+                     "contributes": {{
+                        "commands": [ {{ "command": "one.go", "title": "跑 One" }} ],
+                        "views": {{ "sidebar": [
+                            {{ "id": "one.panel", "name": "我的面板" }}
+                        ] }}
+                     }} }}"#
+            ),
+        )
+        .expect("the manifest is written");
+        directory
+    }
+
+    /// An editor with an extension that brings a view of its own.
+    fn an_editor_with_a_view(name: &str, with_main: bool) -> NativeApplication {
+        let directory = a_project_with_an_extension_that_has_a_view(name, with_main);
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.extension_store_path = Some(directory.join("extensions.json"));
+        app.load_extensions_from(vec![extensions::project_folder(&directory)]);
+        app
+    }
+
+    /// The section of the view of the extension, as the side bar knows it.
+    fn the_section_of_the_view() -> Section {
+        Section::View {
+            id: "one.panel".to_owned(),
+            name: "我的面板".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_view_of_an_extension_is_on_the_activity_bar() {
+        let app = an_editor_with_a_view("extension-view-bar", true);
+
+        let views = app.the_view_sections();
+        assert_eq!(views.len(), 1, "the extension brought one view");
+        assert_eq!(views[0].label(), "我的面板");
+
+        // The sections are the editor's own five, and then the views.
+        let sections = app.the_sections();
+        assert_eq!(sections.len(), 6);
+        assert_eq!(sections[5], views[0]);
+        assert_eq!(sections[5].id(), "one.panel");
+    }
+
+    #[test]
+    fn the_view_of_an_extension_that_has_no_program_is_not_there_and_it_is_said() {
+        let app = an_editor_with_a_view("extension-view-no-main", false);
+
+        assert!(
+            app.the_view_sections().is_empty(),
+            "a view without a program could never be filled"
+        );
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("视图"), "got {status}");
+        assert!(status.contains("one.panel"), "got {status}");
+    }
+
+    #[test]
+    fn the_rows_of_a_view_are_shown_in_the_side_bar() {
+        let mut app = an_editor_with_a_view("extension-view-rows", true);
+
+        app.apply_the_change(
+            "view/setItems",
+            &serde_json::json!({
+                "view": "one.panel",
+                "items": [ { "title": "第一条", "detail": "说明", "command": "one.go" } ]
+            }),
+        )
+        .expect("the rows are put in the view");
+
+        app.sidebar.section = the_section_of_the_view();
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "第一条");
+        assert_eq!(rows[0].detail, "说明");
+        assert_eq!(rows[0].action, SideBarAction::RunCommand("one.go".to_owned()));
+    }
+
+    #[test]
+    fn the_rows_of_a_view_are_replaced_and_not_added_to() {
+        let mut app = an_editor_with_a_view("extension-view-replace", true);
+
+        app.apply_the_change(
+            "view/setItems",
+            &serde_json::json!({
+                "view": "one.panel",
+                "items": [ { "title": "第一条" }, { "title": "第二条" } ]
+            }),
+        )
+        .expect("the rows are put in the view");
+        app.apply_the_change(
+            "view/setItems",
+            &serde_json::json!({
+                "view": "one.panel",
+                "items": [ { "title": "只有这一条" } ]
+            }),
+        )
+        .expect("the rows are put in the view again");
+
+        app.sidebar.section = the_section_of_the_view();
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1, "the second call replaced the first one");
+        assert_eq!(rows[0].title, "只有这一条");
+    }
+
+    #[test]
+    fn a_view_that_is_not_there_is_refused() {
+        let mut app = an_editor_with_a_view("extension-view-unknown", true);
+
+        let said = app
+            .apply_the_change(
+                "view/setItems",
+                &serde_json::json!({ "view": "nothing.likes.this", "items": [] }),
+            )
+            .expect_err("there is no such view");
+        assert!(said.contains("没有这个视图"), "got {said}");
+    }
+
+    #[test]
+    fn a_view_with_nothing_in_it_says_so() {
+        let mut app = an_editor_with_a_view("extension-view-empty", true);
+
+        app.sidebar.section = the_section_of_the_view();
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].title.contains("还没有内容"), "got {}", rows[0].title);
+        // The view says **whose** view it is.
+        assert!(rows[0].detail.contains("One"), "got {}", rows[0].detail);
+    }
+
+    #[test]
+    fn a_row_without_a_command_says_so_when_it_is_pressed() {
+        let mut app = an_editor_with_a_view("extension-view-no-command", true);
+        app.apply_the_change(
+            "view/setItems",
+            &serde_json::json!({
+                "view": "one.panel",
+                "items": [ { "title": "没有命令的一行" } ]
+            }),
+        )
+        .expect("the rows are put in the view");
+        app.sidebar.section = the_section_of_the_view();
+
+        app.press_side_bar(
+            Point { x: 10.0, y: 10.0 },
+            Rect::new(0.0, 0.0, 220.0, 600.0),
+        );
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("没有命令"), "got {status}");
+    }
+
+    #[test]
+    fn the_command_of_a_row_is_run() {
+        let mut app = an_editor_with_a_view("extension-view-command", true);
+        app.apply_the_change(
+            "view/setItems",
+            &serde_json::json!({
+                "view": "one.panel",
+                "items": [ { "title": "有命令的一行", "command": "one.go" } ]
+            }),
+        )
+        .expect("the rows are put in the view");
+        app.sidebar.section = the_section_of_the_view();
+
+        app.press_side_bar(
+            Point { x: 10.0, y: 10.0 },
+            Rect::new(0.0, 0.0, 220.0, 600.0),
+        );
+        // The command is the one of the extension: there is no host here, so
+        // the editor says that it cannot run it — and it says **which**
+        // command it was.
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("one.go"), "got {status}");
+    }
+
+    #[test]
+    fn a_command_of_a_row_that_is_not_there_is_said() {
+        let mut app = an_editor_with_a_view("extension-view-bad-command", true);
+        app.apply_the_change(
+            "view/setItems",
+            &serde_json::json!({
+                "view": "one.panel",
+                "items": [ { "title": "一条", "command": "nothing.likes.this" } ]
+            }),
+        )
+        .expect("the rows are put in the view");
+        app.sidebar.section = the_section_of_the_view();
+
+        app.press_side_bar(
+            Point { x: 10.0, y: 10.0 },
+            Rect::new(0.0, 0.0, 220.0, 600.0),
+        );
+        let status = app.status.clone().expect("the editor says something");
+        assert!(status.contains("没有这条命令"), "got {status}");
+    }
+
+    #[test]
+    fn the_rows_of_a_view_are_thrown_away_when_the_host_is_started_again() {
+        let mut app = an_editor_with_a_view("extension-view-restart", true);
+        app.apply_the_change(
+            "view/setItems",
+            &serde_json::json!({
+                "view": "one.panel",
+                "items": [ { "title": "第一条" } ]
+            }),
+        )
+        .expect("the rows are put in the view");
+
+        // The rows came from the host that is going away: they are not true
+        // any more once it is gone.
+        app.restart_the_extension_host();
+
+        app.sidebar.section = the_section_of_the_view();
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].title.contains("还没有内容"), "got {}", rows[0].title);
+    }
+
+    #[test]
+    fn the_extensions_section_says_that_an_extension_brings_a_view() {
+        let mut app = an_editor_with_a_view("extension-view-listed", true);
+        app.sidebar.section = Section::Builtin(activity_bar::Activity::Extensions);
+
+        let rows = app.sidebar_rows(Rect::new(0.0, 0.0, 220.0, 600.0));
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].detail.contains("1 个视图"),
+            "the view of the extension is said: {}",
+            rows[0].detail
+        );
+    }
+
+    #[test]
+    fn clicking_the_view_of_an_extension_asks_the_host_to_load_it() {
+        let Some(host) = the_fake_host() else {
+            return;
+        };
+        let mut app = an_editor_with_a_view("extension-view-load", true);
+        let log = scratch("extension-view-load.log");
+        app.dev_log = Some(devlog::DevLog::open(log.clone()));
+        app.set_extension_host(extension_host::HostProgram {
+            program: host.display().to_string(),
+            args: Vec::new(),
+        });
+        app.start_extension_host();
+        assert!(app.extension_host.is_some(), "the host is running");
+
+        // The view is the sixth one on the bar: the five of the editor, and
+        // then the view of the extension.
+        let layout = app.window_layout(Size::new(1280.0, 800.0));
+        app.press_activity_bar(
+            Point {
+                x: layout.activity_bar.origin.x + 10.0,
+                y: layout.activity_bar.origin.y + 5.0 * 48.0 + 10.0,
+            },
+            &layout,
+        );
+        assert_eq!(app.sidebar.section, the_section_of_the_view());
+
+        // The host was asked to load the extension of the view.
+        let mut said = String::new();
+        for _ in 0..100 {
+            app.pump_extension_host();
+            said = fs::read_to_string(&log).unwrap_or_default();
+            if said.contains("加载好了") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            said.contains("扩展 one 加载好了"),
+            "the host was asked to load the extension of the view: {said}"
+        );
     }
 }

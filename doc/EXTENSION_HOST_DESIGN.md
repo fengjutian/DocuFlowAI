@@ -24,7 +24,12 @@
   "contributes": {
     "commands": [
       { "command": "rust-tools.format", "title": "格式化 Rust 工程" }
-    ]
+    ],
+    "views": {
+      "sidebar": [
+        { "id": "rust-tools.panel", "name": "Rust 工具" }
+      ]
+    }
   }
 }
 ```
@@ -39,6 +44,7 @@
 | `main` | 否 | 扩展的程序（相对扩展文件夹）；**没有 `main` 的扩展只有清单，不启动** |
 | `activationEvents` | 否 | 什么时候启动它（现在只记录） |
 | `contributes.commands` | 否 | 它加进来的命令：`command`（id）与 `title`（面板里给人看的名字） |
+| `contributes.views` | 否 | 它加进来的视图：`{ "sidebar": [ { "id": "…", "name": "…" } ] }`——**只有 `sidebar` 一个容器认识**，别的容器名是清单的错 |
 
 **读不出来的清单不是半个扩展**：缺 `name`、缺 `version`、缺 `engines`、`main` 写成绝对路径、命令重名——每一种都**逐条说清楚**，这份清单不被采用。
 
@@ -115,6 +121,12 @@ export function activate(context) {
     await context.replaceSelection("新的文本");           // 改当前打开的文件
     await context.setSelection(3, 5);                   // 第 3 行第 5 列
     await context.writeFile("C:/proj/b.txt", "内容");     // 写一个文件
+    await context.editFile("C:/proj/c.txt", [            // 改另一个文件里的文本
+      { startLine: 1, startColumn: 1, endLine: 1, endColumn: 6, text: "新的" }
+    ]);
+    await context.setViewItems("my-ext.panel", [        // 往自己的视图里放行
+      { title: "第一条", detail: "说明", command: "my-ext.go" }
+    ]);
     context.log("a line of log");             // → 开发者面板的日志
     context.showInformationMessage("跑完了");  // → 状态栏
     return "done";                             // → executeCommand 的结果
@@ -122,7 +134,7 @@ export function activate(context) {
 }
 ```
 
-`context` 上有十一样东西：扩展的 id、扩展的文件夹、`registerCommand`、`log`、`showInformationMessage`、`workspaceFolders`、`readFile`、`activeFile`、`replaceSelection`、`setSelection`、`writeFile`。
+`context` 上有十三样东西：扩展的 id、扩展的文件夹、`registerCommand`、`log`、`showInformationMessage`、`workspaceFolders`、`readFile`、`activeFile`、`replaceSelection`、`setSelection`、`writeFile`、`editFile`、`setViewItems`。
 
 **对话是双向的**：后面这三个「问」的方法底下是**宿主反过来问编辑器**（`workspace/workspaceFolders`、`workspace/readFile`、`editor/activeFile`），编辑器**按编号回答**——所以扩展能同时等好几问，答案各自找各自的问题。**读不到的文件是被拒的，不是空文件**；**没有打开的文件是 `null`**。
 
@@ -132,7 +144,9 @@ export function activate(context) {
 - **行列从 1 起算，列按字符算**（一行中文里「第 3 列」是第三个字）；行或列不在那儿就**拒**，并说清楚是第几行、文件有几行。
 - **开着的文件不能从外面写**：磁盘上的与屏幕上的会不是同一份文字，所以**拒**，并说清楚该用哪一个；没开着的写得成，而且**走编辑器自己的写路**（别人在磁盘上改过的文件不会被覆盖）。
 
-面再往两边长（改别的文件、视图、菜单）是 DF-1002 后半段的事。
+**改别的文件里的文本**（`editFile(path, edits)`）另有一条规矩：**改当前文件是改编辑器手里的东西，改别的文件是改磁盘上的东西**——那个文件开着就改它的缓冲区，没开就写磁盘，**两种改法不能混**（混了屏幕上和磁盘上就是两份文字）。开着的那次**仍然是一次事务**（一次 `Ctrl+Z` 整体回退）；没开着的那次**撤销不回来**，状态栏**明说**。**起点与终点都是「位置」**：第 N 列是**第 N 个字之前**的那个位置，**终点是排他的**（要换掉五个字，终点写第 6 列）。
+
+面再往两边长：**视图已经补上（DF-1006）**——清单里 `contributes.views` 声明的视图，**活动栏上多一个图标**，点它侧边栏就切过去，扩展用 `setViewItems` 把行推进来（**整份替换**），点一行跑它带的命令。**菜单**是后面的事。
 
 ### 4.4 安装与清单
 

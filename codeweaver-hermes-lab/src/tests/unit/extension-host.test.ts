@@ -381,3 +381,55 @@ export function activate(context) {
   assert.ok(outcome.reply.error !== undefined, "the host said no");
   assert.match(outcome.reply.error?.message ?? "", /第 9 行/);
 });
+
+test("host: an extension can put rows into a view of the side bar", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.setViewItems("one.panel", [
+      { title: "第一条", detail: "说明", command: "one.go" },
+      { title: "第二条" }
+    ]);
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "view/setItems");
+  assert.equal(question.params["view"], "one.panel");
+  const items = question.params["items"] as Array<Record<string, unknown>>;
+  assert.equal(items.length, 2);
+  assert.equal(items[0]?.["title"], "第一条");
+  assert.equal(items[0]?.["detail"], "说明");
+  assert.equal(items[0]?.["command"], "one.go");
+  assert.equal(items[1]?.["title"], "第二条");
+
+  host.resolve(question.id, { ok: true });
+  const outcome = await running;
+  assert.equal(result(outcome)["result"], "done");
+});
+
+test("host: a view the editor refuses says why", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.setViewItems("nothing.likes.this", []);
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  host.refuse(question.id, "没有这个视图：nothing.likes.this");
+
+  const outcome = await running;
+  assert.ok(outcome.reply.error !== undefined, "the host said no");
+  assert.match(outcome.reply.error?.message ?? "", /没有这个视图/);
+});

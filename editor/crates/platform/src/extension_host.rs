@@ -26,6 +26,7 @@
 //!   loading is the host's business — only it knows which file to load — so
 //!   the editor asks for it and waits for the answer.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -51,6 +52,7 @@ pub fn is_a_change(method: &str) -> bool {
             | "editor/setSelection"
             | "workspace/writeFile"
             | "workspace/editFile"
+            | "view/setItems"
     )
 }
 
@@ -273,6 +275,139 @@ pub fn commands_of(extensions: &[Installed]) -> Vec<ExtensionCommand> {
     commands
 }
 
+/// One view an extension adds to the side bar.
+///
+/// A view is a piece of the side bar that belongs to the extension: the
+/// extension puts its own rows in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionView {
+    /// The id of the view: `publisher.name.something`.
+    pub id: String,
+    /// The name the person reads above it.
+    pub name: String,
+    /// The id of the extension it belongs to.
+    pub extension_id: String,
+    /// The name of the extension it belongs to.
+    pub extension: String,
+}
+
+/// The views the extensions add, and what was refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Views {
+    /// The views, in the order they are shown.
+    pub views: Vec<ExtensionView>,
+    /// What was refused, one line per mistake.
+    pub refusals: Vec<String>,
+}
+
+/// The views the extensions that are switched on add to the side bar.
+///
+/// Three rules, and every one of them is said out loud:
+///
+/// * **An extension that is off has no view.** It is not in the list, so the
+///   side bar does not show it.
+/// * **An extension without a program has no view.** Nothing could put rows
+///   in it, and a view that is always empty is worse than no view at all.
+/// * **A view id belongs to one extension.** The one that comes first wins,
+///   and the other one is told why it did not get one.
+pub fn views_of(extensions: &[Installed]) -> Views {
+    let mut views = Views::default();
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    for installed in extensions.iter().filter(|one| one.enabled) {
+        let extension_id = installed.manifest.id();
+        let extension = installed.manifest.display_name.clone();
+        if installed.manifest.main.is_none() {
+            for view in &installed.manifest.views {
+                views.refusals.push(format!(
+                    "扩展 {extension} 的视图 {} 没有程序，放不出东西来",
+                    view.id
+                ));
+            }
+            continue;
+        }
+        for view in &installed.manifest.views {
+            if !taken.insert(view.id.clone()) {
+                views.refusals.push(format!(
+                    "扩展 {extension} 的视图 {} 跟别人的重了，没装上",
+                    view.id
+                ));
+                continue;
+            }
+            views.views.push(ExtensionView {
+                id: view.id.clone(),
+                name: view.name.clone(),
+                extension_id: extension_id.clone(),
+                extension: extension.clone(),
+            });
+        }
+    }
+    views
+}
+
+/// One row of a view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewItem {
+    /// What the row says.
+    pub title: String,
+    /// What is written on the right of it.
+    pub detail: String,
+    /// The command that runs when the row is clicked.
+    pub command: Option<String>,
+}
+
+/// Reads the view the host wants to fill out of what it asked for.
+pub fn view_id_from(params: &Value) -> Result<String, String> {
+    let view = params
+        .get("view")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|view| !view.is_empty())
+        .ok_or_else(|| "要往视图里放东西，得说清是哪个视图：view 不是它的 id".to_owned())?;
+    Ok(view.to_owned())
+}
+
+/// Reads the rows of a view out of what the host asked for.
+///
+/// A host that asks for something that is not a row is **refused with the
+/// reason**: a host that waits for ever is a host the person has to restart.
+pub fn view_items_from(params: &Value) -> Result<Vec<ViewItem>, String> {
+    let Some(items) = params.get("items").and_then(Value::as_array) else {
+        return Err("要往视图里放东西，得说清放什么：items 不是一个列表".to_owned());
+    };
+    let mut rows = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let number = index + 1;
+        let Some(entry) = item.as_object() else {
+            return Err(format!("第 {number} 行不是一个东西"));
+        };
+        let Some(title) = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        else {
+            return Err(format!("第 {number} 行没有 title"));
+        };
+        let detail = entry
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let command = entry
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(str::to_owned);
+        rows.push(ViewItem {
+            title: title.to_owned(),
+            detail,
+            command,
+        });
+    }
+    Ok(rows)
+}
+
 /// The extensions the host is told about.
 ///
 /// An extension that is off is not told about, and neither is one without a
@@ -378,11 +513,21 @@ impl HostProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codeweaver_extensions::{Contribution, Manifest};
+    use codeweaver_extensions::{Contribution, Manifest, ViewContribution};
     use std::path::PathBuf;
 
     /// An extension as the discovery found it.
     fn an_extension(name: &str, with_main: bool, enabled: bool) -> Installed {
+        an_extension_with_views(name, with_main, enabled, Vec::new())
+    }
+
+    /// An extension that adds views to the side bar.
+    fn an_extension_with_views(
+        name: &str,
+        with_main: bool,
+        enabled: bool,
+        views: Vec<(&str, &str)>,
+    ) -> Installed {
         Installed {
             folder: PathBuf::from(format!("C:/ext/{name}")),
             manifest: Manifest {
@@ -398,6 +543,13 @@ mod tests {
                     command: format!("{name}.go"),
                     title: format!("Run {name}"),
                 }],
+                views: views
+                    .into_iter()
+                    .map(|(id, name)| ViewContribution {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                    })
+                    .collect(),
             },
             enabled,
         }
@@ -605,6 +757,8 @@ mod tests {
         assert!(is_a_change("editor/replaceSelection"));
         assert!(is_a_change("editor/setSelection"));
         assert!(is_a_change("workspace/writeFile"));
+        assert!(is_a_change("workspace/editFile"));
+        assert!(is_a_change("view/setItems"));
         assert!(!is_a_change("workspace/readFile"));
         assert!(!is_a_change("editor/activeFile"));
         assert!(!is_a_change("workspace/workspaceFolders"));
@@ -777,5 +931,108 @@ mod tests {
         let said = edits_of(editor.buffer(), &[a_change(1, 4, 1, 2)])
             .expect_err("the end is before the start");
         assert!(said.contains("终点在起点之前"), "got {said}");
+    }
+
+    #[test]
+    fn the_view_of_an_extension_is_a_section_of_the_side_bar() {
+        let views = views_of(&[an_extension_with_views(
+            "one",
+            true,
+            true,
+            vec![("one.panel", "我的面板")],
+        )]);
+        assert_eq!(views.views.len(), 1);
+        assert_eq!(views.views[0].id, "one.panel");
+        assert_eq!(views.views[0].name, "我的面板");
+        assert_eq!(views.views[0].extension_id, "codeweaver.one");
+        assert_eq!(views.views[0].extension, "Extension one");
+        assert!(views.refusals.is_empty(), "got {:?}", views.refusals);
+    }
+
+    #[test]
+    fn an_extension_that_is_switched_off_has_no_view() {
+        let views = views_of(&[an_extension_with_views(
+            "one",
+            true,
+            false,
+            vec![("one.panel", "我的面板")],
+        )]);
+        assert!(views.views.is_empty());
+    }
+
+    #[test]
+    fn an_extension_without_a_program_has_no_view_and_says_so() {
+        let views = views_of(&[an_extension_with_views(
+            "one",
+            false,
+            true,
+            vec![("one.panel", "我的面板")],
+        )]);
+        assert!(views.views.is_empty());
+        assert!(
+            views.refusals.iter().any(|refusal| refusal.contains("one.panel")),
+            "got {:?}",
+            views.refusals
+        );
+    }
+
+    #[test]
+    fn the_first_view_with_an_id_wins_and_the_other_one_is_told() {
+        let views = views_of(&[
+            an_extension_with_views("one", true, true, vec![("same.panel", "第一个")]),
+            an_extension_with_views("two", true, true, vec![("same.panel", "第二个")]),
+        ]);
+        assert_eq!(views.views.len(), 1);
+        assert_eq!(views.views[0].name, "第一个");
+        assert!(
+            views.refusals.iter().any(|refusal| refusal.contains("same.panel")),
+            "got {:?}",
+            views.refusals
+        );
+    }
+
+    #[test]
+    fn the_rows_of_a_view_are_read_out_of_what_the_host_asked() {
+        let params = serde_json::json!({
+            "view": "one.panel",
+            "items": [
+                { "title": "第一条", "detail": "说明", "command": "one.go" },
+                { "title": "第二条" }
+            ]
+        });
+        assert_eq!(
+            view_id_from(&params).expect("the view is named"),
+            "one.panel"
+        );
+        let rows = view_items_from(&params).expect("the rows are read");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "第一条");
+        assert_eq!(rows[0].detail, "说明");
+        assert_eq!(rows[0].command.as_deref(), Some("one.go"));
+        assert_eq!(rows[1].title, "第二条");
+        assert_eq!(rows[1].detail, "");
+        assert_eq!(rows[1].command, None);
+    }
+
+    #[test]
+    fn a_row_without_a_title_is_refused_with_the_reason() {
+        let params = serde_json::json!({ "view": "one.panel", "items": [{ "detail": "说明" }] });
+        let said = view_items_from(&params).expect_err("a row without a title is refused");
+        assert!(said.contains("第 1 行"), "got {said}");
+        assert!(said.contains("title"), "got {said}");
+    }
+
+    #[test]
+    fn a_view_without_an_id_is_refused_with_the_reason() {
+        let params = serde_json::json!({ "items": [] });
+        let said = view_id_from(&params).expect_err("a view without an id is refused");
+        assert!(said.contains("view"), "got {said}");
+    }
+
+    #[test]
+    fn rows_that_are_not_rows_are_refused_with_the_reason() {
+        let params = serde_json::json!({ "view": "one.panel", "items": "not a list" });
+        let said = view_items_from(&params).expect_err("a list that is not a list is refused");
+        assert!(said.contains("items"), "got {said}");
     }
 }

@@ -145,6 +145,25 @@ export interface ExtensionContext {
    * happen or none of them does.
    */
   editFile(path: string, edits: TextEdit[]): Promise<void>;
+  /**
+   * Puts rows into a view of the side bar.
+   *
+   * The rows are the whole content of the view: a call replaces what was
+   * there, it does not add to it.
+   */
+  setViewItems(view: string, items: ViewItem[]): Promise<void>;
+}
+
+/**
+ * One row of a view of the side bar.
+ */
+export interface ViewItem {
+  /** What the row says. */
+  title: string;
+  /** What is written on the right of it. */
+  detail?: string;
+  /** The command that runs when the row is clicked. */
+  command?: string;
 }
 
 /** The program of an extension, in either of the two shapes it may have. */
@@ -338,6 +357,9 @@ export class ExtensionHost {
       },
       editFile: async (path: string, edits: TextEdit[]): Promise<void> => {
         await this.ask("workspace/editFile", { path, edits });
+      },
+      setViewItems: async (view: string, items: ViewItem[]): Promise<void> => {
+        await this.ask("view/setItems", { view, items });
       }
     };
     try {

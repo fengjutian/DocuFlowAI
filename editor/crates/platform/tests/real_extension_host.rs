@@ -57,6 +57,9 @@ export function activate(context) {
     await context.editFile(context.extensionPath + "/other.txt", [
       { startLine: 1, startColumn: 1, endLine: 1, endColumn: 6, text: "EXT-EDITED" }
     ]);
+    await context.setViewItems("one.panel", [
+      { title: "EXT-ROW", detail: "EXT-DETAIL" }
+    ]);
     context.log("EXT-LOG");
     context.showInformationMessage("EXT-MESSAGE");
     return "EXT-RESULT folders=" + folders.join(",") + " text=" + file.text.trim();
@@ -130,6 +133,7 @@ fn the_extension(folder: &Path) -> Installed {
                 command: "one.go".to_owned(),
                 title: "Run one".to_owned(),
             }],
+            views: Vec::new(),
         },
         enabled: true,
     }
@@ -177,6 +181,10 @@ where
                 }
                 // The editor is asked to change the text of another file.
                 "workspace/editFile" => {
+                    session.answer(*id, serde_json::json!({ "ok": true }))
+                }
+                // The editor is asked to put rows into a view of the side bar.
+                "view/setItems" => {
                     session.answer(*id, serde_json::json!({ "ok": true }))
                 }
                 other => session.refuse(*id, -32601, &format!("没有这个方法：{other}")),
@@ -343,6 +351,23 @@ fn a_real_host_loads_a_real_extension_and_runs_its_command() {
     assert_eq!(edits[0]["endLine"], 1);
     assert_eq!(edits[0]["endColumn"], 6);
     assert_eq!(edits[0]["text"], "EXT-EDITED");
+
+    // The editor was asked to put rows into a view of the side bar: the view
+    // and the rows are all said.
+    let asked_to_fill: Vec<&serde_json::Value> = events
+        .iter()
+        .filter_map(|event| match event {
+            HostEvent::Asked { method, params, .. } if method == "view/setItems" => Some(params),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked_to_fill.len(), 1, "the editor was asked once");
+    let params = asked_to_fill[0];
+    assert_eq!(params["view"].as_str(), Some("one.panel"));
+    let items = params["items"].as_array().expect("the rows are there");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["title"], "EXT-ROW");
+    assert_eq!(items[0]["detail"], "EXT-DETAIL");
 
     // What the extension said comes back as notifications: a line of log and
     // a message for the person.
