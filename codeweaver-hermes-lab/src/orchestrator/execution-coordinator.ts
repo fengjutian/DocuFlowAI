@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AgentAdapterError, type AgentExecution, type AgentRuntimeAdapter, type AgentRuntimeEvent, type AgentTaskInput } from "../types/adapter.js";
+import { AgentAdapterError, type AgentExecution, type AgentRuntimeAdapter, type AgentRuntimeEvent, type AgentTaskInput, type PendingPermission, type RuntimePermissionRequest } from "../types/adapter.js";
 import {
   buildCheckpoint,
   planRecovery,
@@ -367,6 +367,36 @@ export class ExecutionCoordinator {
       if (pending.some(request => request.requestId === requestId)) return executionId;
     }
     return undefined;
+  }
+
+  /**
+   * Every permission request that is still waiting for an answer.
+   *
+   * The adapter that raised a request is the one that has to receive the answer, so a request
+   * carries the execution it belongs to and the runtime that waits for it.
+   *
+   * An adapter that cannot read its own pending list is reported as a warning, never as "no
+   * requests": a dropped request is an agent that waits forever while nobody notices.
+   */
+  pendingApprovals(): { approvals: PendingPermission[]; warnings: string[] } {
+    const approvals: PendingPermission[] = [];
+    const warnings: string[] = [];
+    for (const [executionId, session] of this.sessions) {
+      let pending: RuntimePermissionRequest[];
+      try {
+        pending = session.adapter.getPendingPermissions?.(executionId) ?? [];
+      } catch (error) {
+        warnings.push(
+          `Execution ${executionId}: ${error instanceof Error ? error.message : String(error)}`
+        );
+        continue;
+      }
+      const runtimeId = this.runtimeIdOf(session.adapter);
+      for (const request of pending) {
+        approvals.push({ ...request, ...(runtimeId ? { runtimeId } : {}) });
+      }
+    }
+    return { approvals, warnings };
   }
 
   /** The task input this coordinator started, for lineage and subagent spawning. */

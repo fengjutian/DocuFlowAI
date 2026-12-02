@@ -161,6 +161,17 @@ export interface RuntimePermissionRequest {
 }
 
 /**
+ * A permission question that is still waiting for an answer, with the runtime that waits for it.
+ *
+ * The runtime that raised a question is the one that has to receive the answer, so a request
+ * without its runtime cannot be acted on — and saying so is part of the answer.
+ */
+export interface PendingPermission extends RuntimePermissionRequest {
+  /** The registered runtime that raised the question, when the server can name it. */
+  runtimeId?: string;
+}
+
+/**
  * The adapter never invents an answer. `respondToPermission` sends exactly what the caller decided,
  * and a runtime request without a handler stays pending instead of being auto-approved.
  */

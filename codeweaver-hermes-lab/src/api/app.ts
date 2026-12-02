@@ -593,6 +593,23 @@ async function route(
     return { status: 200, body: { approvals: pending } };
   }
 
+  /**
+   * Every permission request that is waiting for an answer, across all live executions.
+   *
+   * The per-execution endpoint answers for one execution; this one is the inbox: an approval that
+   * arrives while the reader is looking at another page has to be findable somewhere.
+   *
+   * A runtime that cannot read its own pending list is reported as a warning, because "no
+   * requests" and "nobody could ask" are very different answers.
+   */
+  if (method === "GET" && matches(segments, ["api", "v1", "approvals"])) {
+    const { approvals, warnings } = deps.coordinator.pendingApprovals();
+    return {
+      status: 200,
+      body: { approvals, ...(warnings.length > 0 ? { warnings } : {}) }
+    };
+  }
+
   // Design 12.3: an approval is addressed by its own request id, and the decision is the path.
   if (
     method === "POST" &&
