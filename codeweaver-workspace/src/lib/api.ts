@@ -9,6 +9,7 @@ import type {
   ExecutionDetail,
   ExecutionSummaryRecord,
   ExecutionTrace,
+  PendingApproval,
   ResumeResponse,
   RetryResponse,
   RuntimeEntry,
@@ -178,6 +179,15 @@ export const api = {
     request<{ approvals: RuntimePermissionRequest[] }>(
       `/api/v1/executions/${encodeURIComponent(executionId)}/approvals`
     ),
+
+  /**
+   * Every permission request that is waiting for an answer, across all live executions.
+   *
+   * `warnings` names the runtimes that could not be asked: "nobody is waiting" and "nobody could
+   * be asked" are very different answers, and only the server can tell them apart.
+   */
+  listPendingApprovals: () =>
+    request<{ approvals: PendingApproval[]; warnings?: string[] }>("/api/v1/approvals"),
 
   decideApproval: (
     executionId: string,

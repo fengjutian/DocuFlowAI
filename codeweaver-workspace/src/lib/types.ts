@@ -202,6 +202,16 @@ export interface RuntimePermissionRequest {
 }
 
 /**
+ * A permission request that is still waiting for an answer.
+ *
+ * The runtime that raised it is the one that has to receive the answer, so the inbox names it:
+ * a request without its runtime cannot be acted on, and saying so is part of the answer.
+ */
+export interface PendingApproval extends RuntimePermissionRequest {
+  runtimeId?: string;
+}
+
+/**
  * One execution as the server's journal knows it.
  *
  * The live stream cannot tell the console about executions that ran while the console was not

@@ -12,7 +12,7 @@ import { StatusBadge } from "@/components/common/StatusBadge";
 import { api } from "@/lib/api";
 import { formatTokens, relativeTime, shortId } from "@/lib/format";
 import { useApiData } from "@/hooks/useApiData";
-import { useExecutionStream, usePendingPermissionCount } from "@/state/execution-stream";
+import { useExecutionStream } from "@/state/execution-stream";
 
 const ACTIVE_STATUSES = ["running", "starting", "queued", "waiting_approval", "cancelling"];
 
@@ -20,7 +20,10 @@ const ACTIVE_STATUSES = ["running", "starting", "queued", "waiting_approval", "c
 export function OverviewPage({ onNewTask }: { onNewTask: () => void }) {
   const navigate = useNavigate();
   const { executions, streamStatus } = useExecutionStream();
-  const pendingPermissions = usePendingPermissionCount();
+  // The pending approvals are counted by the server, not by this console: only the server knows
+  // which requests are still waiting, and a client-side count would disagree with the inbox.
+  const approvals = useApiData(() => api.listPendingApprovals(), [], { pollMs: 5000 });
+  const pendingPermissions = approvals.data?.approvals.length ?? 0;
   const runtimes = useApiData(() => api.listRuntimes(), []);
   const usage = useApiData(() => api.getUsage(), []);
   const skills = useApiData(() => api.listSkills(), []);
@@ -80,6 +83,16 @@ export function OverviewPage({ onNewTask }: { onNewTask: () => void }) {
             <Button size="lg" variant="outline" onClick={() => navigate("/executions")}>
               查看全部执行<ArrowRight className="size-4" />
             </Button>
+            {pendingPermissions > 0 ? (
+              <Button
+                size="lg"
+                onClick={() => navigate("/approvals")}
+                className="border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+              >
+                <KeyRound className="size-4" />
+                {pendingPermissions} 条待审批
+              </Button>
+            ) : null}
           </div>
         </div>
       </section>

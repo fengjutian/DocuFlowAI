@@ -24,6 +24,7 @@ authenticates, validates, delegates and maps errors; decisions stay in the servi
 | POST | `/api/v1/executions/{id}/retry` | recovery `rebuild`; 409 when recovery decides otherwise |
 | POST | `/api/v1/executions/{id}/resume` | 501 unless the runtime can actually resume |
 | GET | `/api/v1/executions/{id}/approvals` | pending runtime permission requests |
+| GET | `/api/v1/approvals` | the same requests across every live execution — the inbox |
 | POST | `/api/v1/approvals/{requestId}/approve` | approve a pending request (design 12.3) |
 | POST | `/api/v1/approvals/{requestId}/reject` | reject a pending request (design 12.3) |
 | POST | `/api/v1/executions/{id}/approvals/{requestId}` | `{decision: "approve"\|"deny", reason?}` |
@@ -78,6 +79,18 @@ idempotency_not_configured` instead of ignoring the header.
 `evaluationChecks` are the task's acceptance checks. They are declared by the caller, not by the
 model: the runtime may run them, but it may not write them. A task without declared checks has no
 evidence and its completion gate stays closed (D-049).
+
+## Approvals
+
+`GET /api/v1/approvals` is the inbox: every permission request that is still waiting for an answer,
+across all live executions. Each entry names the execution it belongs to and the runtime that waits
+for the answer, because the runtime that raised a request is the one that has to receive it.
+
+A runtime that cannot read its own pending list is reported in `warnings`, not as an empty list: a
+dropped request is an agent that waits forever while nobody notices.
+
+Only **live** executions appear. A restart empties the sessions, and a request raised by an earlier
+process cannot be answered any more — the answer would go to a runtime that no longer holds it.
 
 ## Auth
 

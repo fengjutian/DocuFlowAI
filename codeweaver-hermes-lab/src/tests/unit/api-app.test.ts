@@ -38,20 +38,29 @@ async function harness(options: {
   journal?: JournalStore;
   /** Whether the runtime can continue a finished turn on the same session. */
   canFollowUp?: boolean;
+  /**
+   * Whether reading the pending approvals fails. A runtime that cannot be asked must be reported
+   * as such, not as "there is nothing waiting".
+   */
+  pendingReadFails?: boolean;
 } = {}): Promise<Harness> {
   const starts: StartTaskRequest[] = [];
   const cancelled: string[] = [];
   const approvals: Array<{ executionId: string; requestId: string; decision: string }> = [];
   const followUps: Array<{ executionId: string; prompt: string }> = [];
-  let pending: RuntimePermissionRequest[] = [
-    { requestId: "req-1", executionId: "exec-1", payload: { tool: "shell" } }
-  ];
+  let executionsStarted = 0;
+  let pending: RuntimePermissionRequest[] = [];
 
   const adapter: AgentRuntimeAdapter = {
     async getCapabilities() { return NO_CAPABILITIES; },
     async healthCheck() { return true; },
     async start() {
-      return { executionId: "exec-1", runtimeType: "hermes", status: "running", externalRunId: "run-1" };
+      // Every execution gets its own id and raises its own permission request, so a test that
+      // starts two executions has two sessions with something waiting in each.
+      executionsStarted += 1;
+      const executionId = `exec-${executionsStarted}`;
+      pending.push({ requestId: `req-${executionsStarted}`, executionId, payload: { tool: "shell" } });
+      return { executionId, runtimeType: "hermes", status: "running", externalRunId: "run-1" };
     },
     async getStatus() { return "running"; },
     async cancel(executionId) { cancelled.push(executionId); },
@@ -66,10 +75,10 @@ async function harness(options: {
           }
         }
       : {}),
-    async subscribe(_id, handler) {
+    async subscribe(executionId, handler) {
       handler({
-        eventId: "exec-1:1",
-        executionId: "exec-1",
+        eventId: `${executionId}:1`,
+        executionId,
         projectId: "proj-1",
         taskId: "task-1",
         sequence: 1,
@@ -80,7 +89,10 @@ async function harness(options: {
       return async () => undefined;
     },
     async terminate() { return undefined; },
-    getPendingPermissions() { return pending; },
+    getPendingPermissions(executionId) {
+      if (options.pendingReadFails) throw new Error("the runtime cannot be asked");
+      return pending.filter(item => item.executionId === executionId);
+    },
     async respondToPermission(executionId, requestId, decision) {
       approvals.push({ executionId, requestId, decision: decision.decision });
       pending = pending.filter(item => item.requestId !== requestId);
@@ -88,9 +100,15 @@ async function harness(options: {
   };
 
   const journal = options.journal ?? new InMemoryJournalStore();
-  const coordinator = new ExecutionCoordinator({ adapter, journal });
   const registry = new AgentRuntimeRegistry();
   registry.register({ id: "hermes-local", runtimeType: "hermes", adapter, version: "0.23.0" });
+  const coordinator = new ExecutionCoordinator({
+    adapter,
+    journal,
+    // The same wiring the composition root uses: an approval has to name the runtime that waits
+    // for the answer.
+    runtimeIdOf: candidate => registry.list().find(entry => entry.adapter === candidate)?.id
+  });
   const bus = new EventBus();
 
   const taskService = {
@@ -510,6 +528,58 @@ test("rejects an approval for a request nobody is waiting on", async () => {
     });
     assert.equal(reject.status, 404);
     assert.deepEqual(app.approvals, []);
+  } finally {
+    await app.close();
+  }
+});
+
+test("lists the pending approvals of every live execution in one place", async () => {
+  const app = await harness();
+  try {
+    for (let index = 0; index < 2; index += 1) {
+      await fetch(`${app.url}/api/v1/tasks/task-1/executions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(startBody())
+      });
+    }
+
+    const listed = await fetch(`${app.url}/api/v1/approvals`);
+    const body = await listed.json() as {
+      approvals: Array<{ requestId: string; executionId: string; runtimeId?: string }>;
+      warnings?: string[];
+    };
+
+    assert.equal(listed.status, 200);
+    assert.equal(body.approvals.length, 2);
+    assert.deepEqual(body.approvals.map(item => item.executionId).sort(), ["exec-1", "exec-2"]);
+    // The runtime that waits for the answer has to be named: the answer goes back to it.
+    assert.deepEqual(body.approvals.map(item => item.runtimeId), ["hermes-local", "hermes-local"]);
+    assert.equal(body.warnings, undefined);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a runtime that cannot be asked is a warning, not an empty inbox", async () => {
+  const app = await harness({ pendingReadFails: true });
+  try {
+    await fetch(`${app.url}/api/v1/tasks/task-1/executions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(startBody())
+    });
+
+    const listed = await fetch(`${app.url}/api/v1/approvals`);
+    const body = await listed.json() as {
+      approvals: unknown[];
+      warnings?: string[];
+    };
+
+    assert.equal(listed.status, 200);
+    assert.deepEqual(body.approvals, []);
+    assert.equal(body.warnings?.length, 1);
+    assert.match(body.warnings![0]!, /exec-1/);
   } finally {
     await app.close();
   }

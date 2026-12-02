@@ -95,5 +95,12 @@ DF-1107 / DF-1108（运行时与控制台）：
 - `codeweaver-workspace`：`npx tsc --noEmit` 0 错误；`npx vite build` 成功。新建执行对话框按「提交意图」发键：内容变则换键、失败重试沿用旧键、成功即结束这次意图；服务端答 `idempotentReplay` 时界面明说「之前已经启动过，没有新建」。
 - 顺手修了两处文档漂移：控制台 README 说「`POST /api/v1/runtimes/{id}/disable` 服务端尚未实现」——服务端早就实现了（`src/api/app.ts`），README 与「执行列表来自事件流」的旧说法一并更正。
 
+DF-1109（全局审批中心）：
+
+- `codeweaver-hermes-lab`：`npm run typecheck` 0 错误；`npm test` 725 项，724 通过、0 失败、1 项跳过（仓库原有的）。新增 2 项 API 测试：跨两个活跃执行列出待办并带上等待答复的运行时；运行时读不到自己的待办时返回 `warnings` 而不是空清单。
+- 运行时：`ExecutionCoordinator.pendingApprovals()` 汇总所有活跃执行的待审批；`GET /api/v1/approvals` 是收件箱。适配器读待办失败会变成 warning，不静默丢弃——被丢掉的请求意味着 agent 一直等在那里而没人知道。
+- `codeweaver-workspace`：`npx tsc --noEmit` 0 错误；`npx vite build` 成功。新增「审批中心」页（允许/拒绝、请求内容、所属执行与运行时、读不到待办时的 warning），总览的「待审批」数改用服务端这一个来源并在有待办时给出入口。
+- 删掉了 `usePendingPermissionCount`（客户端从事件流重建的计数），避免与真正的待办不一致。
+
 尚未运行窗口级脚本；按仓库约定留到统一回归。
 

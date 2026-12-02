@@ -43,27 +43,6 @@ export function useExecutionEvents(executionId: string | undefined): CodeWeaverE
   );
 }
 
-/**
- * Permission requests that were raised and not yet resolved.
- *
- * The count comes from the event stream rather than from a separate endpoint: the server keeps the
- * authoritative pending list per execution, and the stream is what the overview can afford to read.
- */
-export function usePendingPermissionCount(): number {
-  const { events } = useExecutionStream();
-  return useMemo(() => {
-    const requested = new Set<string>();
-    const resolved = new Set<string>();
-    for (const event of events) {
-      const requestId = event.data?.["requestId"];
-      if (typeof requestId !== "string") continue;
-      if (event.type === "agent.permission.requested") requested.add(requestId);
-      if (event.type === "agent.permission.resolved") resolved.add(requestId);
-    }
-    return [...requested].filter(id => !resolved.has(id)).length;
-  }, [events]);
-}
-
 /** How the stream state reads to a user; the reconnecting state is the one that needs saying out loud. */
 export function streamStatusLabel(status: StreamStatus): string {
   switch (status) {
