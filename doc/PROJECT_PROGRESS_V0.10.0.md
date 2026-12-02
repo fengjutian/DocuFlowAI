@@ -434,7 +434,7 @@ DF-1004 让扩展**装得上**了，但装的单位是**一个文件夹**：要�
 包的形状认两种：
 
 1. **根目录直接有 `extension.json`**；
-2. **根目录下只有一个文件夹，那个文件夹里有 `extension.json`**（发布者最常见的打包方式）。
+2. **根目录下有个文件夹，那个文件夹里有 `extension.json`**（发布者最常见的打包方式；那个文件夹之外的东西不装）。
 
 这一版的规则：
 
@@ -565,13 +565,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 | **按钮归谁**：**按钮上写的是命令的标题**、**关掉的扩展没有按钮**、**命令不是自己的拒并明说**、**视图不是自己的拒并明说** | `crates/platform/src/extension_host.rs`（`the_button_of_a_menu_entry_runs_the_command_and_says_its_title`、`an_extension_that_is_switched_off_has_no_button`、`a_menu_entry_that_runs_a_command_of_another_one_is_refused`、`a_menu_entry_on_the_view_of_another_one_is_refused`） | 通过 |
 | **按钮摆在哪**：**从右往左**、**放不下的不放（不画一半）**、**点得中** | `crates/platform/src/sidebar.rs`（`the_buttons_of_the_title_bar_come_from_the_right`、`a_button_that_does_not_fit_is_left_out`、`the_button_under_the_point_is_the_one_that_was_pressed`） | 通过 |
 | **窗口**：**按钮出现在视图的标题栏**、**编辑器的分区没有按钮**、**按按钮真的跑那条命令**、**不是自己的命令被拒并明说**、**扩展关掉按钮跟着走** | `crates/platform/src/lib.rs`（DF-1007 的 5 个） | 通过 |
+| **包里的扩展装得上**：zip 包（清单在根）装上了、**包里的文件都在**（程序跟清单一起） | `crates/extensions/src/package.rs`（`a_package_with_the_manifest_at_its_root_is_installed`） | 通过 |
+| **两种形状都认**：清单在根目录的、**清单在一个文件夹里的**（文件夹那一层不装进去，文件夹里面的子目录照装） | `crates/extensions/src/package.rs`（`a_package_with_the_manifest_in_a_folder_is_installed`） | 通过 |
+| **不是 zip 的文件 → 不装**，明说 | `crates/extensions/src/package.rs`（`a_file_that_is_not_a_package_is_not_installed`） | 通过 |
+| **包里没有扩展 → 不装**，明说 | `crates/extensions/src/package.rs`（`a_package_without_a_manifest_is_not_installed`） | 通过 |
+| **清单坏的 → 不装**，明说哪个字段不对 | `crates/extensions/src/package.rs`（`a_package_with_a_broken_manifest_says_which_field_is_wrong`） | 通过 |
+| **包里有两个清单 → 不装**（说不清该装哪一个） | `crates/extensions/src/package.rs`（`a_package_with_two_manifests_is_not_installed`） | 通过 |
+| **清单藏得太深 → 不装**，明说它藏在哪儿（清单要在包的根，或者根下的一个文件夹里） | `crates/extensions/src/package.rs`（`a_package_whose_manifest_is_too_deep_says_where_it_is`） | 通过 |
+| **已经装过 → 不装**，明说 | `crates/extensions/src/package.rs`（`an_extension_that_is_already_installed_is_not_installed_again`） | 通过 |
+| **包不许写到外面去（zip slip）**：条目名带 `..` → **整个包拒掉**，明说是哪个条目，**扩展目录里不留东西** | `crates/extensions/src/package.rs`（`a_package_whose_entries_run_outside_is_refused`） | 通过 |
+| **id 得是安全的文件夹名**：带斜杠 → 拒；**Windows 留给自己用的名字**（`CON`、`NUL` 那些）→ 拒。**装文件夹那条老路也走这道闸**（清单的 `name` 是查过的，**`publisher` 没查过**——那才是洞） | `crates/extensions/src/package.rs`（`an_id_that_is_not_a_folder_name_is_refused`）与 `crates/extensions/src/install.rs`（`an_extension_whose_id_is_not_a_folder_name_is_not_installed`、`an_extension_with_a_name_of_windows_is_not_installed`） | 通过 |
+| **解到一半坏掉 → 不留半个扩展** | `crates/extensions/src/package.rs`（`a_package_that_breaks_half_way_leaves_no_half_extension`） | 通过 |
+| **窗口**：**zip 里的扩展装上了**、**命令进命令表**、**程序跟清单一起装上**、说清是从哪个包装的 | `crates/platform/src/lib.rs`（`an_extension_in_a_package_is_installed_and_its_command_comes_with_it`） | 通过 |
 
-`cargo test --workspace`：**1318 个测试全部通过，0 失败**（`codeweaver-platform` 832 个 lib + 6 个进程级检查 = 838、`codeweaver-extension-host` 32 个、`codeweaver-extensions` 41 个，其余各 crate 见下）。**注意**：`codeweaver-platform` 的那两个进程级检查（真调试适配器、真扩展宿主）在没有环境变量时**自己跳过**（缺 Node 或缺适配器就**大声 BLOCKED**，不是静默通过）——**真运行时的证据在下面「真运行时」那一段**，不靠这一行。
+`cargo test --workspace`：**1332 个测试全部通过，0 失败**（`codeweaver-platform` 833 个 lib + 6 个进程级检查 = 839、`codeweaver-extension-host` 32 个、`codeweaver-extensions` 54 个，其余各 crate 见下）。**注意**：`codeweaver-platform` 的那两个进程级检查（真调试适配器、真扩展宿主）在没有环境变量时**自己跳过**（缺 Node 或缺适配器就**大声 BLOCKED**，不是静默通过）——**真运行时的证据在下面「真运行时」那一段**，不靠这一行。
 `cargo clippy --workspace --all-targets`：退出码 0；只剩 3 条既有告警（`status_line`、`folding::is_empty/len`、`layout::of`），**没有一条是本期代码的**。
 
 **真运行时（真 Node 宿主 + 真扩展）——通过**
 
-`editor/tools/extension-host-check.ps1`（2026-12-01 跑过）：
+`editor/tools/extension-host-check.ps1`（2026-12-01 跑过；**DF-1008 之后又跑了一次：2026-12-02，通过**——DF-1008 动的是**编辑器装扩展的那条路**，协议与运行时没变，但那条路是对着真 Node 宿主走的，所以又跑了一遍）：
 
 - 运行时先构建（`npm run build`），宿主是 `codeweaver-hermes-lab/dist/extension-host/extension-host.js`；
 - 测试二进制复制到 `%LOCALAPPDATA%\CodeWeaver\check` 再跑（**仓库里的二进制是低完整性的，起不了中等完整性的 `node.exe`**）；
@@ -590,12 +602,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 **没有跑的（不算通过）**
 
 - **窗口级验收一次都没跑**：命令面板里看得见扩展的命令、分组是扩展名、按下去扩展真跑、**装上去的扩展在面板里看得见**、**活动栏上看得见扩展的视图、点它侧边栏里真的有行**、**视图的标题栏上看得见扩展的按钮**——这些要开窗口，而窗口级脚本会抢焦点、动指针。本期只写了真宿主的**非窗口**证据（§6.2 的真运行时那一段）。窗口级的脚本还没写，要写的话是 `editor/tools/extension-host-window-check.ps1`（走 `Ctrl+Shift+P` 搜扩展的命令、选中、看状态栏；`Ctrl+Alt+E` 装、`Ctrl+Alt+X` 卸、`Ctrl+Alt+R` 重载；**点活动栏上扩展的图标，看侧边栏里有没有那几行；看视图的标题栏上有没有那个按钮**），**留到统一回归那一轮**。
-- 本期**没有**做：扩展视图的过滤、**只换一个扩展**的热重载、装 zip 与远端、`activationEvents` 的完整语义。
+- 本期**没有**做：扩展视图的过滤、**只换一个扩展**的热重载、装远端、`activationEvents` 的完整语义。
 
 ## 7. 本期结转
 
-1. **扩展 API 的完整面**（DF-1002/1003/1005/1006/1007 之后）：现在扩展能**读**（工作区的根、一个文件的内容、编辑器里打开的文件）、能**改**（替换当前文件的选区、移动光标、写一个没开着的文件、**改别的文件里的文本**——开着就改那个标签的缓冲区、没开着就写盘）、能**执行一条命令**、能**说两句话**、能**占一块自己的地方**（侧边栏里一个自己的视图）、能**在自己的视图的标题栏放按钮**。**API 这一面算是齐了**；还差的是别的：装 zip 与远端、`activationEvents` 的完整语义、只换一个扩展的热重载。
-2. ~~**扩展的安装与卸载**~~ —— **已补上（DF-1004）**：装（写路径 → 复制到扩展目录 → 命令进面板）、卸（挑一个 → **再说一遍要删哪个** → 回车才删 → 命令出面板）、重载（重扫 + 宿主重启）。**还差**：装 zip、装远端与扩展市场、覆盖已装的扩展、扩展的依赖与版本冲突。
+1. **扩展 API 的完整面**（DF-1002/1003/1005/1006/1007 之后）：现在扩展能**读**（工作区的根、一个文件的内容、编辑器里打开的文件）、能**改**（替换当前文件的选区、移动光标、写一个没开着的文件、**改别的文件里的文本**——开着就改那个标签的缓冲区、没开着就写盘）、能**执行一条命令**、能**说两句话**、能**占一块自己的地方**（侧边栏里一个自己的视图）、能**在自己的视图的标题栏放按钮**。**API 这一面算是齐了**；还差的是别的：装远端、`activationEvents` 的完整语义、只换一个扩展的热重载。
+2. ~~**扩展的安装与卸载**~~ —— **已补上（DF-1004）**：装（写路径 → 复制到扩展目录 → 命令进面板）、卸（挑一个 → **再说一遍要删哪个** → 回车才删 → 命令出面板）、重载（重扫 + 宿主重启）。**装 zip 也补上了（DF-1008）**：写 zip 包的路径 → 解包 → 验清单 → 装上（**包不许写到扩展目录外面去**，**id 必须是安全的文件夹名**）。**还差**：装远端与扩展市场、覆盖已装的扩展、扩展的依赖与版本冲突。
 3. **`activationEvents` 的完整语义**：这一版只在命令被按下时加载扩展；`onLanguage`、`onView`、`onStartup` 等没有。事件会传给宿主，但编辑器不据此加载。
 4. **扩展的热重载与调试**：现在有「重新加载扩展」，但它是**全部重启**（宿主被关掉另起一个）；**只换一个扩展**的重载没有，扩展的调试也没有。
 5. **窗口级验收**：扩展命令在面板里的样子、按下去之后的反馈、**装上去的扩展在面板里看得见**，都还没有窗口级的证据。

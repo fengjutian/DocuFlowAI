@@ -1,16 +1,18 @@
 # AGENTS.md
 
-CodeWeaver：一个自研原生编辑器（Rust + wgpu/winit）、一个 Agent 运行时（Node/TypeScript，ACP 端点）与一个 Tauri 控制台组成的 monorepo。本文件是所有 agent 在本仓库工作时的约定。
+CodeWeaver：一个自研原生编辑器（Rust + wgpu/winit）、一个 Agent 运行时（Node/TypeScript，ACP 端点）与一个 Tauri 控制台。本文件是所有 agent 在本仓库工作时的约定。
 
 ## 仓库结构
 
-- `editor/` — 自研原生编辑器，Rust workspace（16 个 crate，产品版本 `0.10.0`）
+- `editor/` — 自研原生编辑器，Rust workspace（16 个 crate，产品版本 `0.10.0`）。**它现在是一个独立的 git 仓库**（远端 `https://github.com/fengjutian/WorkEdit.git`）：**编辑器的代码提交到那儿**，本仓库不再跟踪它（`.gitignore` 里有 `/editor/`）。本仓库留下的是**文档与外壳**。
 - `codeweaver-hermes-lab/` — Agent 运行时、ACP 端点与扩展宿主（TypeScript/Node，`0.10.0`）
 - `codeweaver-workspace/` — 控制台前端 + Tauri 外壳（React/Vite/Tauri，`0.10.0`）
 - `client/` — 上游研究基线（Zed，只读，不提交）
 - `doc/` — 版本文档与设计文档（进度文档、ADR、方案）
 - `scripts/` — 本地开发栈（`dev.py`、`check-runtime.py`）
-- `editor/tools/` — 窗口级验收脚本（PowerShell）
+- `editor/tools/` — 窗口级验收脚本（PowerShell，在 WorkEdit 仓库里）
+
+**代码与文档分家了**：改编辑器的代码 → 在 `editor/` 里提交并推到 WorkEdit；改进度文档、设计文档、`third_party` 清单 → 在**本仓库**提交。**写版本文档仍然先写**（`doc/PROJECT_PROGRESS_V0.X.0.md`），只是它住在父仓库、代码住在 WorkEdit。
 
 ## 常用命令
 

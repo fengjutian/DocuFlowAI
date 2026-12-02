@@ -4,6 +4,62 @@ version = "1.13.1"
 license = "MIT OR Apache-2.0"
 source = "https://crates.io/crates/regex/1.13.1"
 
+# The packages of a zip file, and what is needed to read one that is
+# compressed (DF-1008: an extension that is published is a zip package).
+[[dependency]]
+name = "zip"
+version = "9.9.0"
+license = "MIT"
+source = "https://crates.io/crates/zip/9.9.0"
+
+[[dependency]]
+name = "flate2"
+version = "1.1.11"
+license = "MIT OR Apache-2.0"
+source = "https://crates.io/crates/flate2/1.1.11"
+
+[[dependency]]
+name = "zlib-rs"
+version = "0.6.8"
+license = "Zlib"
+source = "https://crates.io/crates/zlib-rs/0.6.8"
+
+[[dependency]]
+name = "crc32fast"
+version = "1.5.6"
+license = "MIT OR Apache-2.0"
+source = "https://crates.io/crates/crc32fast/1.5.6"
+
+[[dependency]]
+name = "constant_time_eq"
+version = "0.6.2"
+license = "CC0-1.0 OR MIT-0 OR Apache-2.0"
+source = "https://crates.io/crates/constant_time_eq/0.6.2"
+
+[[dependency]]
+name = "nix"
+version = "0.32.0"
+license = "MIT"
+source = "https://crates.io/crates/nix/0.32.0"
+
+[[dependency]]
+name = "typed-path"
+version = "0.13.0"
+license = "MIT OR Apache-2.0"
+source = "https://crates.io/crates/typed-path/0.13.0"
+
+[[dependency]]
+name = "zeroize"
+version = "1.9.2"
+license = "Apache-2.0 OR MIT"
+source = "https://crates.io/crates/zeroize/1.9.2"
+
+[[dependency]]
+name = "zeroize_derive"
+version = "1.5.0"
+license = "Apache-2.0 OR MIT"
+source = "https://crates.io/crates/zeroize_derive/1.5.0"
+
 [[asset]]
 name = "codicons"
 version = "0.0.46-24"
