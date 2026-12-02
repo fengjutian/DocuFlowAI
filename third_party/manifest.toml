@@ -1,3 +1,16 @@
+# The dependencies this repository ships.
+#
+# Two groups live here, and they belong to two repositories:
+#
+# * The Rust crates are the editor's. The editor moved into its own repository (WorkEdit), and
+#   this list is the record it left behind — those crates are not built by this repository.
+# * The npm entries are this repository's own runtime dependencies: the agent runtime
+#   (codeweaver-hermes-lab) and the console (codeweaver-workspace). `scripts/check-third-party.py`
+#   checks them against the lock files, and CI runs that check.
+#
+# Only dependencies that go into the deliverable are listed. Build tools (devDependencies) do not
+# ship and are not listed.
+
 [[dependency]]
 name = "regex"
 version = "1.13.1"

@@ -9,8 +9,9 @@ Two rules, both from AGENTS.md:
   ``package.json``: a range is not a pin, and the range and the lock file disagreeing is exactly
   the case a manifest cannot record.
 
-Only runtime dependencies are checked. Build tools (``devDependencies``) do not ship, so they do
-not belong in the license list — the same rule the editor's crate list follows.
+Only **direct** runtime dependencies are checked. Build tools (``devDependencies``) do not ship, so
+they do not belong in the license list — the same rule the editor's crate list follows. Transitive
+packages keep the license their own package declares and are not listed here one by one.
 
 The two Node projects are the ones this repository owns now. The editor lives in its own
 repository (WorkEdit) and keeps its own crate list, so the Rust entries still in this manifest are

@@ -67,6 +67,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 5. **未完成项只能标「计划 / 进行中 / 阻塞」**，界面占位不算完成。
 6. **开发优先，测试收口**：实现过程中不要每步都跑全量回归；把回归集中到一轮里跑完，验收数字回填进版本文档 §6。开发阶段只跑不影响桌面的检查（`cargo test`、`npm test`），窗口级脚本留到统一回归那一轮。
 
+## CI 与依赖登记（父仓库）
+
+- `.github/workflows/ci.yml` 是这个仓库的门禁，推送与 PR 都跑四个 job：**运行时**（`npm run typecheck` + `npm test`）、**控制台**（`npx tsc --noEmit` + `npx vite build`）、**本地开发栈**（Python 语法 + `--help`）、**第三方依赖登记**（`scripts/check-third-party.py`）。跑在 **Node 22**（README 声明的最低版本）与 **windows-latest** 上。
+- **CI 里没有、也不该有**需要真实运行时的证据（要模型 key、要活的 Hermes、要 WSL2 边界）。那些仍然是人工门禁；Mock 契约通过**不能**当成真实运行时通过。
+- **编辑器不在这个仓库的 CI 里**：它住在 WorkEdit，窗口级脚本会抢桌面，统一回归那一轮再跑。
+- **新加依赖要登记**：直接运行时依赖必须在 `third_party/manifest.toml`（解析后的固定版本 + 许可证 + 来源）与 `third_party/LICENSES.md` 里有条目；`python scripts/check-third-party.py` 会核对，CI 也跑它。补条目用 `--write`（许可证从 `node_modules` 里读），补完再 `--check` 验一遍。**开发依赖（devDependencies）不登记**——它们不进交付物。
+
 ## 代码风格
 
 - Rust edition 2024；注释与文档注释一律英文，UI 文案用中文。

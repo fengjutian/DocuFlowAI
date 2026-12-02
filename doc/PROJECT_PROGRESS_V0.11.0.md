@@ -118,5 +118,13 @@ DF-1109（全局审批中心）：
 - `codeweaver-workspace`：`npx tsc --noEmit` 0 错误；`npx vite build` 成功。新增「审批中心」页（允许/拒绝、请求内容、所属执行与运行时、读不到待办时的 warning），总览的「待审批」数改用服务端这一个来源并在有待办时给出入口。
 - 删掉了 `usePendingPermissionCount`（客户端从事件流重建的计数），避免与真正的待办不一致。
 
+DF-1110（CI 发布门禁与依赖登记）：
+
+- 新增 `.github/workflows/ci.yml`：四个门禁——运行时（`npm run typecheck` + `npm test`）、控制台（`npx tsc --noEmit` + `npx vite build`）、本地开发栈（`py_compile` + 两个脚本的 `--help`）、第三方依赖登记。跑在 Node 22 与 windows-latest 上，push 与 PR 都触发。
+- 新增 `scripts/check-third-party.py`：两个 Node 项目的**直接运行时依赖**必须在 `third_party/manifest.toml` 里有条目，版本与 lock 文件解析出的版本一致、来源是 npm registry；清单里多余的 npm 条目也报出来（陈旧条目）。一次列全所有问题，`--write` 能按 `node_modules` 里的许可证补条目，补完重新读清单再验一遍。
+- `third_party/manifest.toml` 补齐 19 个 npm 依赖（pi-agent-core 1.5.0、pi-ai 1.5.0、jsonc-parser 3.3.1、以及控制台的 16 个），并加了一段头注释说明 Rust crate 那组是编辑器留下的记录。`third_party/LICENSES.md` 补齐同样的 19 条许可证。
+- 本机验证：`python scripts/check-third-party.py` → `ok: 19 runtime dependencies are declared with their resolved versions`；`npm ci --dry-run` 两个子项目都退出 0（lock 与 package.json 一致）；两个 Python 脚本的 `--help` 与 `py_compile` 都退出 0；`ci.yml` 用 YAML 解析器读过，四个 job 都在。
+- **CI 里刻意没有**需要真实运行时的证据（模型 key、活的 Hermes、WSL2 边界）：按仓库规矩，Mock 契约通过与真实运行时通过分开记录，CI 不替代后者。编辑器也不在这个 CI 里——它住在 WorkEdit，窗口级脚本会抢桌面。
+
 尚未运行窗口级脚本；按仓库约定留到统一回归。
 

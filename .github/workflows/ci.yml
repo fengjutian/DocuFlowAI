@@ -1,0 +1,89 @@
+# The gate every push goes through.
+#
+# What is in this file: the checks that are hermetic — no model, no Hermes server, no desktop, no
+# network beyond the package registry. What is not in it: the evidence that needs a real runtime
+# (a model key, a live Hermes, the WSL2 boundary). Those stay a manual gate, and a passing mock
+# contract never stands in for them: the mock contract and the real runtime are recorded
+# separately (AGENTS.md).
+#
+# The editor is not in this file. It lives in its own repository (WorkEdit) and has its own
+# window-level checks, which are not run here on purpose — they take the desktop over.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runtime:
+    name: 运行时（类型检查 + 单元测试）
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: codeweaver-hermes-lab
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # Node 22 is the floor the README declares; the gate runs on the floor, so a feature
+          # that only works on a newer Node cannot slip in.
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: codeweaver-hermes-lab/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      # The integration test that needs a live Hermes server skips itself when none is configured;
+      # the rest are the mock contract, which is what can run without a runtime.
+      - run: npm test
+
+  console:
+    name: 控制台（类型检查 + 打包）
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: codeweaver-workspace
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: codeweaver-workspace/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      # The desktop shell (Tauri) is not built here: it needs Rust and a WebView2 runtime, and
+      # its window-level checks take the desktop over.
+      - run: npx vite build
+
+  scripts:
+    name: 本地开发栈（语法与命令行）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m py_compile scripts/dev.py scripts/check-runtime.py scripts/check-third-party.py
+      # The stack has to at least answer for its own command line: a script that cannot print its
+      # usage cannot be started either.
+      - run: python scripts/dev.py --help
+      - run: python scripts/check-runtime.py --help
+
+  third-party:
+    name: 第三方依赖登记
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # Every dependency that goes into the deliverable has to be declared with its resolved
+      # version and its license. A dependency added without being declared fails here.
+      - run: python scripts/check-third-party.py
