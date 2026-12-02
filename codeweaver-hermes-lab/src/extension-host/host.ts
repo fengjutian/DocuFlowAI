@@ -75,6 +75,30 @@ export interface ExtensionFile {
   text: string;
 }
 
+/**
+ * One change of the text of a file.
+ *
+ * The places are counted the way the editor counts them: the line and the
+ * column both start at one, and the column counts characters, not bytes.
+ *
+ * The two columns are **places**: the column is the place *before* the
+ * character of that number, the same way the status bar counts the column of
+ * a caret. The characters between the two places are the ones that change —
+ * to replace five characters, the end is the sixth column.
+ */
+export interface TextEdit {
+  /** The line the change starts at, counted from one. */
+  startLine: number;
+  /** The column the change starts at, counted from one. */
+  startColumn: number;
+  /** The line the change ends at, counted from one. */
+  endLine: number;
+  /** The column the change ends at, counted from one. */
+  endColumn: number;
+  /** The text that goes there. */
+  text: string;
+}
+
 /** What an extension is given when it is loaded. */
 export interface ExtensionContext {
   /** The id of the extension. */
@@ -109,6 +133,18 @@ export interface ExtensionContext {
    * on the screen and the text on the disk would not be the same text.
    */
   writeFile(path: string, text: string): Promise<void>;
+  /**
+   * Changes the text of a file.
+   *
+   * The file may be any file: one that is open in the editor is changed in
+   * the editor (the person undoes the whole of it with one undo), and one
+   * that is not open is changed on the disk (and that cannot be undone in
+   * the editor).
+   *
+   * The changes are put in at once: they are one change, and they either all
+   * happen or none of them does.
+   */
+  editFile(path: string, edits: TextEdit[]): Promise<void>;
 }
 
 /** The program of an extension, in either of the two shapes it may have. */
@@ -299,6 +335,9 @@ export class ExtensionHost {
       },
       writeFile: async (path: string, text: string): Promise<void> => {
         await this.ask("workspace/writeFile", { path, text });
+      },
+      editFile: async (path: string, edits: TextEdit[]): Promise<void> => {
+        await this.ask("workspace/editFile", { path, edits });
       }
     };
     try {

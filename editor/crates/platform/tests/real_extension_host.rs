@@ -42,10 +42,11 @@ use codeweaver_platform::extension_host::{self, HostEvent, HostSession, Subject}
 /// said, and a word is easier to look for than a sentence.
 ///
 /// The command **asks the editor** for the roots of the workspace and for the
-/// text of a file, and it **makes the editor do** two things: replace the
-/// selection of the file that is open, and write a file. The answers have to
-/// find their own questions, and the things the editor is asked to do are
-/// answered too — otherwise the extension waits for ever.
+/// text of a file, and it **makes the editor do** three things: replace the
+/// selection of the file that is open, write a file, and change the text of
+/// **another** file. The answers have to find their own questions, and the
+/// things the editor is asked to do are answered too — otherwise the extension
+/// waits for ever.
 const PROGRAM: &str = r#"
 export function activate(context) {
   context.registerCommand("one.go", async () => {
@@ -53,6 +54,9 @@ export function activate(context) {
     const file = await context.readFile(context.extensionPath + "/notes.txt");
     await context.replaceSelection("EXT-REPLACED");
     await context.writeFile(context.extensionPath + "/written.txt", "EXT-WRITTEN");
+    await context.editFile(context.extensionPath + "/other.txt", [
+      { startLine: 1, startColumn: 1, endLine: 1, endColumn: 6, text: "EXT-EDITED" }
+    ]);
     context.log("EXT-LOG");
     context.showInformationMessage("EXT-MESSAGE");
     return "EXT-RESULT folders=" + folders.join(",") + " text=" + file.text.trim();
@@ -169,6 +173,10 @@ where
                     session.answer(*id, serde_json::json!({ "ok": true }))
                 }
                 "workspace/writeFile" => {
+                    session.answer(*id, serde_json::json!({ "ok": true }))
+                }
+                // The editor is asked to change the text of another file.
+                "workspace/editFile" => {
                     session.answer(*id, serde_json::json!({ "ok": true }))
                 }
                 other => session.refuse(*id, -32601, &format!("没有这个方法：{other}")),
@@ -308,6 +316,34 @@ fn a_real_host_loads_a_real_extension_and_runs_its_command() {
         "the editor was asked to write the file: {changes:?}"
     );
 
+    // The editor was asked to change the text of **another** file: the file,
+    // the line and the columns of the change are all said.
+    let asked_to_edit: Vec<&serde_json::Value> = events
+        .iter()
+        .filter_map(|event| match event {
+            HostEvent::Asked { method, params, .. } if method == "workspace/editFile" => {
+                Some(params)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked_to_edit.len(), 1, "the editor was asked once");
+    let params = asked_to_edit[0];
+    assert!(
+        params["path"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("other.txt"),
+        "the editor was asked about the other file: {params}"
+    );
+    let edits = params["edits"].as_array().expect("the changes are there");
+    assert_eq!(edits.len(), 1, "there is one change");
+    assert_eq!(edits[0]["startLine"], 1);
+    assert_eq!(edits[0]["startColumn"], 1);
+    assert_eq!(edits[0]["endLine"], 1);
+    assert_eq!(edits[0]["endColumn"], 6);
+    assert_eq!(edits[0]["text"], "EXT-EDITED");
+
     // What the extension said comes back as notifications: a line of log and
     // a message for the person.
     let said: Vec<String> = events
@@ -326,6 +362,102 @@ fn a_real_host_loads_a_real_extension_and_runs_its_command() {
         said.iter().any(|text| text.contains("EXT-MESSAGE")),
         "the message of the extension came back: {said:?}"
     );
+
+    session.shutdown();
+}
+
+/// An extension that was **installed** is really loaded by the real host.
+///
+/// The check above writes the extension into a folder by hand. This one goes
+/// through the way the editor installs one: the folder is copied into the
+/// extensions folder, and what the editor hands to the host is what the
+/// discovery finds there. A manifest that the install path reads is a
+/// manifest that the real host is told about.
+#[test]
+fn an_installed_extension_is_really_loaded_and_its_command_really_runs() {
+    let (Some(node), Some(script)) = (node(), script()) else {
+        return;
+    };
+
+    // The extension, in a folder of its own, with the manifest in it.
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("extension-host-real-install-source")
+        .join("one");
+    std::fs::create_dir_all(&source).expect("the folder is made");
+    std::fs::write(source.join("main.mjs"), PROGRAM).expect("the program is written");
+    std::fs::write(source.join("notes.txt"), NOTES).expect("the notes are written");
+    std::fs::write(
+        source.join("extension.json"),
+        r#"{ "name": "one", "displayName": "One", "version": "1.0.0",
+             "publisher": "codeweaver", "main": "./main.mjs",
+             "engines": { "codeweaver": ">=0.10.0" },
+             "activationEvents": ["onCommand:one.go"],
+             "contributes": { "commands": [
+                { "command": "one.go", "title": "Run one" }
+             ] } }"#,
+    )
+    .expect("the manifest is written");
+
+    // It is installed the way the editor installs it: the folder is copied
+    // into the extensions folder of the user.
+    let target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("extension-host-real-installed");
+    let _ = std::fs::remove_dir_all(&target);
+    let installed = codeweaver_extensions::install(&source, &target, &[])
+        .expect("the extension is installed");
+    assert_eq!(installed.manifest.id(), "codeweaver.one");
+    assert!(
+        installed.folder.join("main.mjs").is_file(),
+        "the program came along with the manifest"
+    );
+
+    // What the editor tells the host is what the install path produced.
+    let commands = extension_host::commands_of(std::slice::from_ref(&installed));
+    assert_eq!(commands.len(), 1, "the installed extension has one command");
+    let command = &commands[0];
+    assert_eq!(command.id, "one.go");
+    assert!(command.runnable, "the installed extension has a program");
+
+    let specs = extension_host::specs_of(std::slice::from_ref(&installed));
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].folder, installed.folder.display().to_string());
+
+    let mut session = HostSession::start(&node, &[script], &specs, "0.10.0")
+        .expect("the real host starts");
+    let events = until(&mut session, "handshake", |events| {
+        answer(events, &Subject::Handshake).is_some()
+    });
+    match answer(&events, &Subject::Handshake).expect("the host said hello") {
+        HostEvent::Answer { error, .. } => assert!(error.is_none(), "got {error:?}"),
+        other => panic!("expected an answer, got {other:?}"),
+    }
+
+    // The command of the installed extension really runs.
+    let extension = extension_host::loaded_of(std::slice::from_ref(&installed), &command.extension_id)
+        .expect("the extension is there");
+    session
+        .run_command(&command.id, &extension)
+        .expect("the command is asked for");
+    let events = until(&mut session, "the command", |events| {
+        answer(events, &Subject::Command("one.go".to_owned())).is_some()
+    });
+    let run = answer(&events, &Subject::Command("one.go".to_owned())).expect("it ran");
+    match run {
+        HostEvent::Answer { error, result, .. } => {
+            assert!(error.is_none(), "got {error:?}");
+            let said = result
+                .as_ref()
+                .expect("the host said what the command did")
+                .to_string();
+            assert!(
+                said.contains("EXT-RESULT"),
+                "the result is what the installed extension returned: {said}"
+            );
+        }
+        other => panic!("expected an answer, got {other:?}"),
+    }
 
     session.shutdown();
 }

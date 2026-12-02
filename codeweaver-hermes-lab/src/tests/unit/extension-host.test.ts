@@ -326,3 +326,58 @@ export function activate(context) {
   assert.ok(outcome.reply.error !== undefined, "the host said no");
   assert.match(outcome.reply.error?.message ?? "", /正开着/);
 });
+
+test("host: an extension can make the editor change the text of another file", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.editFile("C:/work/a.txt", [
+      { startLine: 1, startColumn: 1, endLine: 1, endColumn: 6, text: "新的" }
+    ]);
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  assert.equal(question.method, "workspace/editFile");
+  assert.equal(question.params["path"], "C:/work/a.txt");
+  const edits = question.params["edits"] as Array<Record<string, unknown>>;
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0]?.["startLine"], 1);
+  assert.equal(edits[0]?.["startColumn"], 1);
+  assert.equal(edits[0]?.["endLine"], 1);
+  assert.equal(edits[0]?.["endColumn"], 6);
+  assert.equal(edits[0]?.["text"], "新的");
+
+  host.resolve(question.id, { ok: true });
+  const outcome = await running;
+  const said = result(outcome);
+  assert.equal(said["result"], "done");
+});
+
+test("host: a change of another file that the editor refuses says why", async () => {
+  const folder = anExtension(`
+export function activate(context) {
+  context.registerCommand("one.go", async () => {
+    await context.editFile("C:/work/a.txt", [
+      { startLine: 9, startColumn: 1, endLine: 9, endColumn: 2, text: "x" }
+    ]);
+    return "done";
+  });
+}
+`);
+  const host = new ExtensionHost();
+  await host.handle(request("activate", { id: "one", folder, main: "./main.mjs" }));
+
+  const running = host.handle(request("executeCommand", { command: "one.go" }));
+  const question = await waitForQuestion(host);
+  host.refuse(question.id, "第 1 处改动的起点：这个文件只有 2 行，没有第 9 行");
+
+  const outcome = await running;
+  assert.ok(outcome.reply.error !== undefined, "the host said no");
+  assert.match(outcome.reply.error?.message ?? "", /第 9 行/);
+});

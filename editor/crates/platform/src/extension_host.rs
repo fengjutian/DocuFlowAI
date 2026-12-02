@@ -47,8 +47,90 @@ pub use codeweaver_extension_host::{HostEvent, HostSession, LoadedExtension, Sub
 pub fn is_a_change(method: &str) -> bool {
     matches!(
         method,
-        "editor/replaceSelection" | "editor/setSelection" | "workspace/writeFile"
+        "editor/replaceSelection"
+            | "editor/setSelection"
+            | "workspace/writeFile"
+            | "workspace/editFile"
     )
+}
+
+/// One change of the text of a file, as an extension says it.
+///
+/// The places are counted the way the editor counts them: **the line and the
+/// column both start at one**, and the column counts **characters**, not
+/// bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    /// The line the change starts at, counted from one.
+    pub start_line: usize,
+    /// The column the change starts at, counted from one.
+    pub start_column: usize,
+    /// The line the change ends at, counted from one.
+    pub end_line: usize,
+    /// The column the change ends at, counted from one.
+    pub end_column: usize,
+    /// The text that goes there.
+    pub text: String,
+}
+
+/// Reads the changes of a file out of what the host asked for.
+///
+/// A host that asks for something that is not a change is **refused with the
+/// reason**: a host that waits for ever is a host the person has to restart.
+pub fn edits_from(params: &Value) -> Result<Vec<TextEdit>, String> {
+    let Some(items) = params.get("edits").and_then(Value::as_array) else {
+        return Err("要改一个文件，得说清改哪儿：edits 不是一个列表".to_owned());
+    };
+    let mut edits = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let number = index + 1;
+        let line = |key: &str| -> Result<usize, String> {
+            item.get(key)
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .ok_or_else(|| format!("第 {number} 处改动没有 {key}"))
+        };
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("第 {number} 处改动没有 text"));
+        let start_line = line("startLine")?;
+        let start_column = line("startColumn")?;
+        let end_line = line("endLine")?;
+        let end_column = line("endColumn")?;
+        edits.push(TextEdit {
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+            text: text?.to_owned(),
+        });
+    }
+    Ok(edits)
+}
+
+/// The changes as ranges of the text of the file.
+///
+/// The places are turned into offsets **against the text as it is now**: a
+/// change that points outside the file is **refused with the reason**, the
+/// same way `offset_of` refuses a line that is not there.
+pub fn edits_of(
+    buffer: &Buffer,
+    edits: &[TextEdit],
+) -> Result<Vec<(std::ops::Range<TextOffset>, String)>, String> {
+    let mut changes = Vec::with_capacity(edits.len());
+    for (index, edit) in edits.iter().enumerate() {
+        let number = index + 1;
+        let start = offset_of(buffer, edit.start_line, edit.start_column)
+            .map_err(|reason| format!("第 {number} 处改动的起点：{reason}"))?;
+        let end = offset_of(buffer, edit.end_line, edit.end_column)
+            .map_err(|reason| format!("第 {number} 处改动的终点：{reason}"))?;
+        if end < start {
+            return Err(format!("第 {number} 处改动的终点在起点之前"));
+        }
+        changes.push((start..end, edit.text.clone()));
+    }
+    Ok(changes)
 }
 
 /// The place of a caret, in the way a person says it: the line and the
@@ -611,5 +693,89 @@ mod tests {
         let mut editor = an_editor("first\nsecond\n");
         assert!(set_selection(&mut editor, 9, 1).is_err(), "there is no ninth line");
         assert_eq!(editor.caret().0, 0, "the caret stayed where it was");
+    }
+
+    /// A change of the text of a file, as an extension says it.
+    fn a_change(start_line: usize, start_column: usize, end_line: usize, end_column: usize) -> TextEdit {
+        TextEdit {
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+            text: "goodbye".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_changes_are_read_out_of_what_the_host_asked() {
+        let edits = edits_from(&serde_json::json!({
+            "edits": [
+                { "startLine": 1, "startColumn": 1, "endLine": 1, "endColumn": 6, "text": "goodbye" }
+            ]
+        }))
+        .expect("the change is read");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].start_line, 1);
+        assert_eq!(edits[0].start_column, 1);
+        assert_eq!(edits[0].end_line, 1);
+        assert_eq!(edits[0].end_column, 6);
+        assert_eq!(edits[0].text, "goodbye");
+    }
+
+    #[test]
+    fn something_that_is_not_a_change_is_refused_with_the_reason() {
+        let said = edits_from(&serde_json::json!({ "edits": "no" }))
+            .expect_err("it is not a list of changes");
+        assert!(said.contains("edits"), "got {said}");
+
+        let said = edits_from(&serde_json::json!({ "edits": [ { "startLine": 1 } ] }))
+            .expect_err("the change does not say where it starts");
+        assert!(said.contains("第 1 处"), "got {said}");
+        assert!(said.contains("startColumn"), "got {said}");
+    }
+
+    #[test]
+    fn a_place_is_turned_into_a_range_of_the_text() {
+        let editor = an_editor("hello world\n");
+        let changes = edits_of(editor.buffer(), &[a_change(1, 1, 1, 6)])
+            .expect("the change fits in the file");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].0, TextOffset(0)..TextOffset(5));
+        assert_eq!(changes[0].1, "goodbye");
+    }
+
+    #[test]
+    fn the_column_of_a_place_counts_characters_and_not_bytes() {
+        let editor = an_editor("中文中文\n");
+        let changes = edits_of(editor.buffer(), &[a_change(1, 3, 1, 4)])
+            .expect("the change fits in the file");
+        // The third character is at six bytes: every character of a Chinese
+        // line is three bytes.
+        assert_eq!(changes[0].0, TextOffset(6)..TextOffset(9));
+    }
+
+    #[test]
+    fn a_place_that_is_outside_the_file_is_named() {
+        let editor = an_editor("hello\n");
+        let said = edits_of(editor.buffer(), &[a_change(9, 1, 9, 2)])
+            .expect_err("there is no ninth line");
+        assert!(said.contains("第 9 行"), "got {said}");
+        assert!(said.contains("第 1 处"), "got {said}");
+    }
+
+    #[test]
+    fn a_place_of_zero_is_refused() {
+        let editor = an_editor("hello\n");
+        let said = edits_of(editor.buffer(), &[a_change(0, 1, 0, 2)])
+            .expect_err("the lines start at one");
+        assert!(said.contains("从 1 起算"), "got {said}");
+    }
+
+    #[test]
+    fn a_change_that_ends_before_it_starts_is_refused() {
+        let editor = an_editor("hello\n");
+        let said = edits_of(editor.buffer(), &[a_change(1, 4, 1, 2)])
+            .expect_err("the end is before the start");
+        assert!(said.contains("终点在起点之前"), "got {said}");
     }
 }

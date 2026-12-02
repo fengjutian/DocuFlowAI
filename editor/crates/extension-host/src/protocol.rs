@@ -41,6 +41,12 @@ pub const REPLACE_SELECTION: &str = "editor/replaceSelection";
 pub const SET_SELECTION: &str = "editor/setSelection";
 /// The method the host uses to make the editor write a file.
 pub const WRITE_FILE: &str = "workspace/writeFile";
+/// The method the host uses to make the editor change the text of a file.
+///
+/// It is the one that changes **another** file: the file that is open is
+/// changed by `REPLACE_SELECTION`, and a file that is not open is changed by
+/// `WRITE_FILE`.
+pub const EDIT_FILE: &str = "workspace/editFile";
 /// The method that asks the host to stop.
 pub const SHUTDOWN: &str = "shutdown";
 /// The notification the host sends for its own log.

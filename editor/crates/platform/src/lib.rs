@@ -8671,7 +8671,83 @@ impl NativeApplication {
                 self.write_a_file_for_the_host(Path::new(path), text)?;
                 Ok(serde_json::json!({ "ok": true }))
             }
+            "workspace/editFile" => {
+                let path = params
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let edits = extension_host::edits_from(params)?;
+                self.edit_a_file_for_the_host(Path::new(path), &edits)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
             other => Err(format!("编辑器没有这个方法：{other}")),
+        }
+    }
+
+    /// Changes the text of a file that the host of the extensions asked for.
+    ///
+    /// A file that is **open** is changed in the editor: the change is **one
+    /// transaction** (one undo takes the whole of it back), the tab says that
+    /// it has changes that are not on the disk, and the language server of
+    /// **that** file hears about the new text.
+    ///
+    /// A file that is **not** open is changed on the disk, through the
+    /// workspace: a file that somebody else changed on the disk is not
+    /// overwritten. That change cannot be undone in the editor — the same
+    /// trade-off the renaming of a file that is not open makes — and the
+    /// status bar says so.
+    fn edit_a_file_for_the_host(
+        &mut self,
+        path: &Path,
+        edits: &[extension_host::TextEdit],
+    ) -> Result<(), String> {
+        let uri = codeweaver_lsp::protocol::file_uri(path);
+        match self.pane_of_a_file(&uri) {
+            Some(index) => {
+                let changes = extension_host::edits_of(self.panes[index].editor.buffer(), edits)?;
+                self.panes[index]
+                    .editor
+                    .replace_edits(changes)
+                    .map_err(|error| format!("写不进去：{error}"))?;
+                // The tab now says that it has changes that are not on disk,
+                // and the server of **that** file has to hear about the new
+                // text: its answers are about the text that is on screen.
+                self.sync_dirty_flags();
+                self.tell_server_about_the_change_of(index);
+                self.status = Some(format!(
+                    "扩展改了 {} 的 {} 处",
+                    path.display(),
+                    edits.len()
+                ));
+                Ok(())
+            }
+            None => {
+                let mut document = self
+                    .workspace
+                    .open(path)
+                    .map_err(|error| format!("{} 读不出来：{error}", path.display()))?;
+                let mut buffer = codeweaver_text::Buffer::new(document.saved_text());
+                let changes = extension_host::edits_of(&buffer, edits)?;
+                let text_edits: Vec<codeweaver_text::TextEdit> = changes
+                    .iter()
+                    .map(|(range, text)| {
+                        codeweaver_text::TextEdit::new(range.clone(), text.clone())
+                    })
+                    .collect();
+                let transaction = codeweaver_text::Transaction::new(buffer.version(), text_edits);
+                buffer
+                    .apply(transaction)
+                    .map_err(|error| format!("{} 改不了：{error}", path.display()))?;
+                self.workspace
+                    .save(&mut document, &buffer.text())
+                    .map_err(|error| format!("{} 写不进去：{error}", path.display()))?;
+                self.status = Some(format!(
+                    "扩展改了磁盘上的 {}（{} 处，撤销不回来）",
+                    path.display(),
+                    edits.len()
+                ));
+                Ok(())
+            }
         }
     }
 
@@ -16550,6 +16626,190 @@ mod tests {
         assert!(!file.exists(), "nothing was written");
     }
 
+    // ---- DF-1005: the extension changes the text of another file.
+
+    /// The change an extension asks for: the first word of the first line is
+    /// replaced.
+    ///
+    /// The two columns are **places**: the first word is five characters long,
+    /// so it ends at the sixth column — the same way the editor counts the
+    /// column of a caret that stands after it.
+    fn a_change_of_the_first_word(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "path": "",
+            "edits": [
+                {
+                    "startLine": 1, "startColumn": 1,
+                    "endLine": 1, "endColumn": 6,
+                    "text": text
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn the_text_of_another_file_that_is_open_is_changed_in_that_tab() {
+        let directory = scratch_dir("extension-edit-open");
+        let first = directory.join("first.txt");
+        let second = directory.join("second.txt");
+        fs::write(&first, "first file\n").expect("the file is written");
+        fs::write(&second, "hello file\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&first);
+        app.open_file(&second);
+        let index = app
+            .panes
+            .iter()
+            .position(|pane| {
+                pane.document
+                    .as_ref()
+                    .is_some_and(|document| document.path() == second)
+            })
+            .expect("the second file is open");
+
+        let mut params = a_change_of_the_first_word("other");
+        params["path"] = serde_json::json!(second.display().to_string());
+        app.apply_the_change("workspace/editFile", &params)
+            .expect("the file is changed");
+
+        assert_eq!(
+            app.panes[index].editor.text(),
+            "other file\n",
+            "the text of the other tab changed"
+        );
+        assert!(
+            app.panes[index].is_dirty(),
+            "the tab says it has changes that are not on the disk"
+        );
+    }
+
+    #[test]
+    fn the_change_of_another_file_is_one_undo() {
+        let directory = scratch_dir("extension-edit-undo");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "hello world\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let mut params = a_change_of_the_first_word("goodbye");
+        params["path"] = serde_json::json!(file.display().to_string());
+        app.apply_the_change("workspace/editFile", &params)
+            .expect("the file is changed");
+        assert_eq!(app.editor().text(), "goodbye world\n");
+
+        // One undo takes the whole change back.
+        app.editor_mut().undo().expect("the change can be taken back");
+        assert_eq!(
+            app.editor().text(),
+            "hello world\n",
+            "the whole change went back with one undo"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_open_is_changed_on_the_disk() {
+        let directory = scratch_dir("extension-edit-closed");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "hello world\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+
+        let mut params = a_change_of_the_first_word("goodbye");
+        params["path"] = serde_json::json!(file.display().to_string());
+        app.apply_the_change("workspace/editFile", &params)
+            .expect("the file is changed");
+
+        let text = fs::read_to_string(&file).expect("the file is read");
+        assert_eq!(text, "goodbye world\n", "the file on the disk has the new text");
+        let said = app.status.clone().expect("the editor says what it did");
+        assert!(said.contains("撤销不回来"), "got {said}");
+    }
+
+    #[test]
+    fn a_change_that_is_outside_the_file_is_refused_and_the_reason_is_said() {
+        let directory = scratch_dir("extension-edit-outside");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "hello world\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let said = app
+            .apply_the_change(
+                "workspace/editFile",
+                &serde_json::json!({
+                    "path": file.display().to_string(),
+                    "edits": [
+                        { "startLine": 9, "startColumn": 1, "endLine": 9, "endColumn": 2, "text": "x" }
+                    ]
+                }),
+            )
+            .expect_err("there is no ninth line");
+        assert!(said.contains("第 9 行"), "got {said}");
+        assert!(said.contains("2 行"), "got {said}");
+        assert_eq!(app.editor().text(), "hello world\n", "the text did not change");
+    }
+
+    #[test]
+    fn a_line_starts_at_one() {
+        let directory = scratch_dir("extension-edit-zero");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "hello world\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        let said = app
+            .apply_the_change(
+                "workspace/editFile",
+                &serde_json::json!({
+                    "path": file.display().to_string(),
+                    "edits": [
+                        { "startLine": 0, "startColumn": 1, "endLine": 0, "endColumn": 2, "text": "x" }
+                    ]
+                }),
+            )
+            .expect_err("there is no zeroth line");
+        assert!(said.contains("从 1 起算"), "got {said}");
+    }
+
+    #[test]
+    fn the_column_of_a_change_counts_characters() {
+        let directory = scratch_dir("extension-edit-chinese");
+        let file = directory.join("notes.txt");
+        fs::write(&file, "中文中文\n").expect("the file is written");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+        app.open_file(&file);
+
+        // The third character of the first line: the third one, not the third
+        // byte.
+        let said = app
+            .apply_the_change(
+                "workspace/editFile",
+                &serde_json::json!({
+                    "path": file.display().to_string(),
+                    "edits": [
+                        { "startLine": 1, "startColumn": 3, "endLine": 1, "endColumn": 4, "text": "X" }
+                    ]
+                }),
+            )
+            .expect("the file is changed");
+        assert_eq!(app.editor().text(), "中文X文\n");
+        let _ = said;
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_changed() {
+        let directory = scratch_dir("extension-edit-missing");
+        let file = directory.join("nowhere.txt");
+        let mut app = NativeApplication::new(None).expect("the application starts");
+
+        let mut params = a_change_of_the_first_word("x");
+        params["path"] = serde_json::json!(file.display().to_string());
+        let said = app
+            .apply_the_change("workspace/editFile", &params)
+            .expect_err("there is no such file");
+        assert!(said.contains("读不出来"), "got {said}");
+        assert!(!file.exists(), "nothing was written");
+    }
+
     #[test]
     fn the_text_of_the_file_that_is_open_is_replaced_and_it_is_dirty_afterwards() {
         let directory = scratch_dir("extension-replace");
@@ -16625,19 +16885,22 @@ mod tests {
     ///
     /// It brings a command, so that the command table can be looked at after
     /// it is installed.
-    fn an_extension_to_install(name: &str) -> PathBuf {
-        let directory = scratch_dir(&format!("extension-to-install-{name}"));
-        let folder = directory.join("source").join(name);
+    ///
+    /// The `key` is the name of the folder the extension is written in:
+    /// **every check has a folder of its own**, because a scratch folder is
+    /// wiped before it is made, and two checks that share one wipe each
+    /// other's.
+    fn an_extension_to_install(key: &str) -> PathBuf {
+        let directory = scratch_dir(&format!("extension-to-install-{key}"));
+        let folder = directory.join("source").join("my-tool");
         fs::create_dir_all(&folder).expect("the folder is made");
         fs::write(
             folder.join("extension.json"),
-            format!(
-                r#"{{ "name": "{name}", "displayName": "{name}", "version": "1.0.0",
-                     "engines": {{ "codeweaver": ">=0.10.0" }}, "main": "./main.js",
-                     "contributes": {{ "commands": [
-                        {{ "command": "{name}.go", "title": "跑 {name}" }}
-                     ] }} }}"#
-            ),
+            r#"{ "name": "my-tool", "displayName": "My Tool", "version": "1.0.0",
+                 "engines": { "codeweaver": ">=0.10.0" }, "main": "./main.js",
+                 "contributes": { "commands": [
+                    { "command": "my-tool.go", "title": "跑 My Tool" }
+                 ] } }"#,
         )
         .expect("the manifest is written");
         folder
@@ -16660,7 +16923,7 @@ mod tests {
 
     #[test]
     fn an_extension_is_installed_and_its_command_comes_with_it() {
-        let source = an_extension_to_install("my-tool");
+        let source = an_extension_to_install("install");
         let (mut app, folder) = an_editor_with_its_own_extension_folder("extension-install");
 
         // The command opens the box that asks for the folder.
@@ -16710,7 +16973,7 @@ mod tests {
 
     #[test]
     fn an_extension_that_is_already_installed_is_not_installed_again() {
-        let source = an_extension_to_install("my-tool");
+        let source = an_extension_to_install("twice");
         let (mut app, _) = an_editor_with_its_own_extension_folder("extension-install-twice");
         assert!(app.install_the_extension(&source.display().to_string()));
         assert_eq!(app.extensions.len(), 1);
@@ -16723,7 +16986,7 @@ mod tests {
 
     #[test]
     fn an_extension_is_taken_away_and_its_command_goes_with_it() {
-        let source = an_extension_to_install("my-tool");
+        let source = an_extension_to_install("other-tab");
         let (mut app, folder) = an_editor_with_its_own_extension_folder("extension-uninstall");
         assert!(app.install_the_extension(&source.display().to_string()));
         assert!(app.commands.get("my-tool.go").is_some(), "the command is there");
@@ -16786,7 +17049,7 @@ mod tests {
 
     #[test]
     fn the_extensions_are_read_again_when_they_are_reloaded() {
-        let source = an_extension_to_install("my-tool");
+        let source = an_extension_to_install("undo");
         let (mut app, folder) = an_editor_with_its_own_extension_folder("extension-reload");
         assert!(app.extensions.is_empty());
 
@@ -16866,7 +17129,7 @@ mod tests {
         let Some(host) = the_fake_host() else {
             return;
         };
-        let source = an_extension_to_install("my-tool");
+        let source = an_extension_to_install("closed");
         let (mut app, _) = an_editor_with_its_own_extension_folder("extension-host-restart");
         let log = scratch("extension-host-restart.log");
         app.dev_log = Some(devlog::DevLog::open(log.clone()));
