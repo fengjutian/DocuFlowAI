@@ -6,6 +6,16 @@
 
 ## 2. 编辑器核心体验
 
+- 修复异步补全归属。只接受最近一次请求的响应，显示和确认时均校验标签、文档、缓冲区版本及光标。
+
+- 正文汉字优先使用统一的简体中文字体。验证中英混排的字形与光标测量共用同一排版路径。
+
+- 应用菜单栏可用。File、Edit、Selection、View、Go、Run、Terminal 七个标题各自打开真实菜单；菜单里的每一条都是编辑器真实存在的命令，快捷键与命令表一致，现在用不了的命令写暗。
+
+- 浮层盖住底下的字。窗口分两轮画：先所有矩形，再所有字。浮在字上的东西改到第三轮画——菜单、补全列表、悬浮提示、代码操作、标签页与资源管理器的右键菜单、快速打开、符号面板——底下的字不再透过面板显出来。
+
+- 窗口的颜色由主题管着，VS Code 的主题直接内置。颜色按 VS Code 的 token id 命名（`editor.background`、`menu.background`、`sideBar.background`…），VS Code 自带的主题（Dark 2026、Light 2026、Dark Modern、Dark+、Dark VS、Light Modern、Light+、Light VS、High Contrast Black）以原始 JSON 收进 `editor/vendor/vscode-themes/`；每个绘制函数都从调色板取色，不再各写一份。默认主题是 VS Code 1.150 自带的 **Dark 2026**（编辑区 `#121314`、侧栏 `#191A1B`），VS Code 的其余主题可在设置里挑。
+
 - 参数签名提示；Semantic Tokens；Inlay Hints；CodeLens。
 - 补全 snippet/占位符跳转/resolve。
 
@@ -66,10 +76,21 @@
 
 - 已实现：智能 Enter、自动缩进、括号与引号自动闭合；专项测试 4 项。
 - 已实现：诊断波浪线、行尾诊断、当前行快速修复灯泡；Code Action 请求携带当前行诊断；专项测试 2 项。
+- 已实现：应用菜单栏。七个标题各自打开菜单，条目全部对应真实命令，快捷键取自命令表；点击条目运行命令，键盘上下键移动、回车执行、Esc 关闭。菜单专项测试 18 项。
+- 已实现：浮层第三轮。窗口先画矩形、再画字，浮层最后画；菜单、补全列表、悬浮提示、代码操作、两个右键菜单、快速打开与符号面板都挪进浮层。渲染 crate 13 项测试通过。
+- 已实现：窗口配色改为主题驱动。此前窗口没有主题层，颜色由各绘制模块各自硬编码（文档地面 `#030404`、强调蓝 `#4D94F5`、侧栏 `#050506`），因此与 VS Code 无关；V0.11.0 的 DF-1102 也写明「不逐像素复制 VS Code」。现已建主题层并内置 VS Code 官方主题 JSON，全部绘制调用改为从调色板取色，连窗口清屏色也归入主题。默认主题已改成 VS Code 1.150 自带的 Dark 2026，CodeWeaver Dark 保留在设置里可挑（`editor/tools/*.ps1` 里 22 个脚本共 73 处颜色常量是精确断言，容差 6~14/255；31 个脚本各自把 `workbench.colorTheme` 钉在 CodeWeaver Dark 上，验收颜色与默认主题互不相干），VS Code 的七个主题作为可选项摆进设置（Dark 2026、Light 2026、Dark Modern、Dark+、Light Modern、Light+、Dark High Contrast；Dark VS 与 Light VS 是 Dark+/Light+ 站着的底，只作 include 源）。窗口级视觉验收待统一回归。
 - 进行中：参数签名提示。
 - 计划：其余条目。
 
 ## 6. 验收记录
+
+- 异步补全按 JSON-RPC 请求 ID 丢弃过期响应，显示及应用时校验标签、URI、缓冲区版本和光标。LSP 补全集成测试通过，确认响应携带原请求 ID。`codeweaver-platform` 编译检查通过，窗口级切页和乱序响应验收待完成。
+
+- 正文中英混排已统一常用汉字的首选字体，汉字与拉丁文本共用正文设置字号。渲染 crate 11 项测试通过，覆盖截图中的两组常用汉字的字体选择。窗口级视觉验收待完成。
+
+- 应用菜单栏接上了真实命令。此前点击七个标题中的任何一个都只是打开命令面板，标题本身是装饰。`crates/platform/src/menu_bar.rs` 现在写着菜单表：每个标题一条菜单，菜单里的每一条是编辑器真实存在的命令 id；旁边的快捷键取自命令表的 keybinding，不另写一份；现在用不了的命令（例如没有打开文件时的「保存文件」）写暗，点击时状态栏说明原因。专项测试 18 项：菜单里没有空菜单、每条命令在 `default_registry()` 里真的存在（菜单不再有点了没反应的条目）、快捷键与命令表一致、命中与绘制用同一套行高（点到的和画出来的是同一个）、分隔线不是可选项、键盘移动不会停在分隔线上、菜单开在自己的标题下面、渲染层确认菜单的地、每条的名字和快捷键都被画出来。`cargo test -p codeweaver-platform` 通过 902 项。窗口级点击与键盘验收待统一回归。
+
+- 渲染器加了浮层这一轮，浮在字上的东西不再被底下的字透出来。此前窗口只分两轮：先所有矩形、再所有字，于是**任何画在第一轮的浮层都被全窗口的文字压着**——截图里菜单下面透出文件树的字就是这个原因（补全列表、悬浮提示、代码操作、两个右键菜单同样如此）。现在 `FrameScene` 多了 `overlay_quads` 与 `overlay_glyph_runs`，绘制顺序是：窗口的矩形 → 窗口的字 → 浮层的矩形 → 浮层的字，浮层的字在所有字之后画。菜单、补全列表、悬浮提示、代码操作、标签页与资源管理器右键菜单、快速打开、符号面板全部挪进浮层；面板型窗口（设置、命令面板、搜索、Git、开发者面板）仍旧整窗覆盖，不受影响。渲染 crate 13 项测试通过（新增 2 项：浮层的矩形与文字与窗口的分开存放），平台 crate 903 项通过，编辑器 workspace 全量测试通过。窗口级视觉验收待统一回归。
 
 - VS Code 分段前缀树已原样搬运至 `editor/vendor/vscode-prefix-tree/`。五份 TypeScript 文件和 MIT 许可证通过 SHA-256 核对。TypeScript 严格编译和 Node 测试通过，覆盖精确查找、父子匹配、相邻路径区分和子树删除。待接入目录级规则索引。
 
@@ -84,6 +105,26 @@
 - 基础 snippet 展开器已通过 `editor-core` 单元测试（27 项全通过），覆盖默认文本、同编号占位符、转义、Unicode 字节范围和不支持的语法。补全接入、导航及真实 LSP 验收仍待完成。
 
 - VS Code snippet 扫描器已移植到 `editor/crates/editor-core/src/snippet.rs`，许可证随 crate 保留。`cargo test -p codeweaver-editor-core` 通过 26 项测试，新增测试覆盖标点、整数、变量名、混合 Unicode 文本及 EOF 的 UTF-8 字节范围。补全入口尚未接入，完整 snippet 能力仍待验收。
+
+- 窗口配色改为主题驱动。此前**仓库里没有主题层**：颜色由每个绘制模块各自写死一份（文档地面 `#030404`、强调蓝 `#4D94F5`、侧栏 `#050506`、状态栏 `#040405`），跟 VS Code 的 token 体系毫无关系；`doc/PROJECT_PROGRESS_V0.11.0.md` 的 DF-1102 也明确写着「以信息密度和层级为目标，不逐像素复制 VS Code」。所以「颜色为什么不是 VS Code 的颜色」的根因是**从来没按 VS Code 的那套来**，不是某处写错了色值。
+  做法：`crates/platform/src/theme.rs` 与 `theme/{builtin,parse,scopes}.rs` 构成主题层，颜色按 VS Code 的 token id 命名（`editor.background`、`sideBar.background`、`menu.selectionBackground`…），VS Code 自带主题以原始 JSON 收进 `editor/vendor/vscode-themes/`（Dark 2026 / Light 2026 / Dark Modern / Dark+ / Dark VS / Light Modern / Light+ / Light VS / High Contrast Black，附上游 LICENSE）。每个绘制函数新增 `theme: &Palette` 作为最后一个参数（约定：参数名 `theme`，位置在最后）。
+  应用侧接线（`crates/platform/src/lib.rs`）：`NativeApplication` 持有 `theme: theme::Theme`（启动时取 `theme::builtin::registry().default_theme()`），`Chrome` 带 `theme: &'a theme::Palette`，`build_scene` 开头取出 `let theme = chrome.theme;`，再传给**每一个**绘制调用——面包屑、行号槽、缩略图、菜单栏、弹出菜单、活动栏、侧栏、侧栏行、状态栏、命令面板、启动器、搜索面板、快速打开、符号面板、补全列表、代码操作、资源管理器菜单、标签页菜单、Git 面板、调试控制台、开发者面板、底部面板、文档正文。
+  默认主题**已改成 VS Code 1.150 自带的 `Dark 2026`**（编辑区 `#121314`、侧栏 `#191A1B`、标签栏 `#202122`）：用户要「VS Code 的深色 设置默认」。`crates/platform/src/theme/builtin.rs` 的 registry 把 `Dark 2026` 放在第一位（`Registry::default_theme()` 取第一个），`crates/platform/src/settings.rs` 里 `workbench.colorTheme` 的默认值随之变成 `Dark 2026`，两处断言同步改。编辑器自己那套 **CodeWeaver Dark** 仍在设置里可以挑，只是不是默认了——它的 JSON 一个字没改：那些槽位值本来就是作者写下的意图值，旧管线把意图值当线性值写进 sRGB 表面才让屏幕偏亮，管线修好后正好显示成作者写的颜色。
+  为了让「默认主题是哪一个」和「验收脚本断言哪一种颜色」互不相干：编辑器读的是 `%APPDATA%\CodeWeaver\settings.json` 里的 `workbench.colorTheme`，而**每个验收脚本现在都把 `APPDATA` 指向自己的一份**（`tools/` 下 31 个脚本全部覆盖，目录名取自脚本名，互不串味），脚本因此永远看到同一套颜色，与运行验收的人机器上选了什么主题无关。做法照的是原本就在 `bracket-check.ps1` 里的那个写法。
+  主题由脚本自己钉：每个脚本在自己的 `%APPDATA%` 里写 `{"workbench.colorTheme": "CodeWeaver Dark"}`（`tools/` 下 31 个脚本全部覆盖；其中五个本来自己写 `{"fontSize": 100}` 的脚本把主题**并进同一个 JSON**，没有另写一次覆盖掉字号）。选 CodeWeaver Dark 是因为它的槽位**全是不透明的**，屏显值就是槽位值，不必算半透明颜色与底色混合的结果；`Dark 2026` 有几个槽位带 alpha（选区、括号匹配、菜单选中、focusBorder），断言它们要同时知道底色再算混合，容易脆。
+  窗口的**清屏色**原来写在 render crate 里（`FrameScene::default()` 的 `Color::rgb(0.047, 0.055, 0.071)`），换浅色主题时窗口四周会留一圈深色。新增槽位 `window_background`（CodeWeaver Dark 取 `#0C0E12`，与原值差 0.015/0.025/0.105 个 255 分量，远在容差内），`build_scene` 把 `scene.clear` 交给主题。
+  文字颜色（scope → 种类）这里踩了一个坑并修掉：编辑器只有十六种**种类**，主题里却是成百上千条 **scope** 规则。原算法按「越具体越优先」挑，结果 Dark Modern 里那条 Java 通配符导入的规则（`variable.language.wildcard.java` → `#d4d4d4`）把**所有关键字**都染成了灰白，而 VS Code 里只有 Java 的 `import *` 是那个颜色。改成 VS Code 真正的做法：每种**种类**配一个**代表 scope**（关键字 `keyword`、运算符 `keyword.operator`、数字 `constant.numeric`、常量 `variable.other.constant`……），一条规则只有在它的 scope 是代表 scope 的**前缀**时才给这个种类上色，好几条都算数时取最长、一样长取写在后面的。代表 scope 取的是一族 scope 的**根**，不是某一种语言的，所以只说一种语言的规则不会再污染整个种类。修完 Dark Modern 的关键字回到 VS Code 的 `#569CD6`，字符串 `#CE9178`、注释 `#6A9955`、数字 `#B5CEA8`、函数 `#DCDCAA`、类型 `#4EC9B0`、常量 `#4FC1FF` 全部与 VS Code 一致；七个主题逐个核过。文档见 `editor/docs/THEME.md`。
+  状态：主题接线相关的编译错误（12 处 + 15 处 E0061）全部清零，`cargo check -p codeweaver-platform` 通过。主题相关单测 **29 项全通过**（`theme/builtin.rs` 9 项，钉住 Dark Modern 的 `editor.background` = `#1F1F1F`、Dark+ 继承 Dark 的 `#1E1E1E`、Light Modern 地面为白、Dark Modern 的 `keyword` = `#569CD6`、Dark 2026 的 `editor.background` = `#121314` 与 `sideBar.background` = `#191A1B`；`theme/parse.rs` 14 项，覆盖 JSONC 注释/尾逗号、`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`、`include` 的先读后覆盖、最长前缀规则、单一语言的规则不污染整个种类；`theme/scopes.rs` 4 项、`theme.rs` 2 项）。平台 crate 全量 **945 项通过 / 0 失败**（1 项忽略；单线程跑，并行跑会因 git.exe 争用和 quick_open 的 3 秒超时随机变红）。窗口级视觉验收（切换主题后逐屏比对）待统一回归。
+
+- 窗口颜色管线修好，**屏幕上的像素就是主题里的十六进制**。上一条「颜色为什么不是 VS Code 的颜色」的根因查到底了：根子不在主题，在**渲染器**。窗口表面是 sRGB 格式，而**色块**的颜色被当线性值写进去，硬件写出来时又按 sRGB 转了一次 → 同一个颜色，色块比文字亮一截（VS Code 的 `Dark 2026` 里编辑区地面是 `#121314`，当时屏显 `#626262`，近一倍的亮度；侧栏 `#191A1B` 屏显 `#565656`）；**文字**走 glyphon，它自己做了 sRGB→线性，所以文字一直是对的，只有方块错。
+  做法：`crates/render/src/scene.rs` 新增 `Color::to_linear()` 与 `srgb_to_linear()`（标准 sRGB 曲线，与 glyphon 里那条同一条），`crates/render/src/lib.rs` 在色块进表面前统一转换（`quad_instance()` 一处，浮层走同一条路）；清屏色不再交给 GPU 的 clear——各后端语义不一致（DX12 原样写、Vulkan 先转 sRGB），改成**整屏画一个矩形**，和别的色块走同一条路。文字路径一行没动。
+  实测（抓编辑器自己的窗口，PrintWindow + PW_RENDERFULLCONTENT，1618×1047，两次抓取一致）：编辑区地面 `(18,19,20)` = `#121314`、侧栏 `(25,26,27)` = `#191A1B`、活动栏 `(25,26,27)` = `#191A1B`、正文最亮像素 `(187,190,191)` ≈ `#bfbfbf`（抗锯齿边缘略暗）——**与 VS Code 的值逐位相同**；改前同一处抓到的地面是 `#626262`、侧栏 `#565656`。渲染 crate **17 项测试通过**（新增 4 项：主题色往返屏幕不变、色块进表面时是线性值、地面矩形盖住整个窗口、文字与色块同色），平台 crate **953 项通过 / 0 失败**。约定同步改掉：`AGENTS.md` 里「方块要 sRGB 换算、文字不用」那条已经作废（两边现在同一套换算），`editor/docs/adr/0009-syntax-highlighting.md` §9 记了这次的前后对照。
+
+- 2026-12-02 默认主题切换到 VS Code 1.150 自带的 **Dark 2026**。上游 `extensions/theme-defaults/package.json` 里这个主题的 id 与 UI label 都叫「Dark 2026」（`package.nls.json` 的 `dark2026ThemeLabel`），我们的注册名与上游一字不差。做法：`crates/platform/src/theme/builtin.rs` 的 registry 把 `Dark 2026` 排在第一位（`Registry::default_theme()` 取第一个），`crates/platform/src/settings.rs` 里 `workbench.colorTheme` 的默认值随之变成 `Dark 2026`（设置页下拉里它是第一项，CodeWeaver Dark 是第二项），两处断言同步改；应用侧取默认主题的三个入口（`lib.rs`、`editor_view.rs`、`menu_bar.rs`）都走 `registry().default_theme()`，跟着就变了。CodeWeaver Dark 保留在设置里可挑，它的 JSON 一个字没改——那些槽位值本来就是作者写下的意图值，旧管线把意图值当线性值写进 sRGB 表面才让屏幕偏亮，管线修好后正好显示成作者写的颜色。编辑器 workspace 全量测试通过（**1555 项 / 0 失败 / 1 忽略**，平台 crate 953 项），`cargo clippy -p codeweaver-platform --all-targets` **0 error**、24 条告警都不在本轮改动的文件里。窗口级视觉验收（默认主题下逐屏比对）待统一回归。
+
+- 窗口级验收脚本的颜色基线重刷：**79 处**断言。渲染管线改掉之后屏幕像素就是主题的十六进制，方块和文字不再有两套换算，脚本里那套 `To-Pixel`/`To-Bytes` 的换算函数也就没有意义了。`editor/tools/` 下 22 个带颜色断言的脚本、共 **79 处**颜色常数（此前记作 73 处，漏的是 window-check 的 5 处和 workbench-check 的 1 处——它们用的是 `To-Screen` 而不是 `To-Pixel`）全部改成**裸字节** `@(r, g, b)`，每条后面注明它是主题里的哪个槽位，例如 `$BAR_RGB = @(4, 4, 5)   # the ground of the bar with the activities, activityBar.background`；`To-Pixel`/`To-Bytes`/`To-Srgb` 三个换算函数在脚本里已无用途，删掉（作为长度换算的那份 `To-Screen` 保留）。
+  值不是把旧字面量机械换算出来的，是**逐条对着当前代码查出主题槽位**再取值；有几处旧常数早就过期了：activity-bar 的 `$BAR_RGB` 对应的是**菜单栏**的地面（活动栏自己的地面旧时是 `(0.015, 0.017, 0.021)`，现在是 `activityBar.background` = `#040405`）；search 的 `$BOX_RGB` 是搜索框的 `codeweaver.list.background`、不是输入框；breadcrumbs 的 `$DIRECTORY_RGB` 是**侧栏**里的目录名；git 的 `$NEW_RGB`/`$ADDED_RGB`/`$STAGED_RGB` 分别是 `codeweaver.git.modified`/`untracked`/`added`；debug 的 `$FRAME_RGB` 与 `$VARIABLE_RGB` 现在都是 `codeweaver.text.soft`。槽位值的唯一来源是主题侧（`crates/platform/src/themes/codeweaver-dark.json` 的键）与代码侧（`crates/platform/src/theme.rs` 的 `Window` 结构，`slot()` 按「主 id → 回落 id → 编辑器自己的默认值」取值）。
+  静态校验：31 个脚本的 PowerShell 语法全过，写进各自隔离 `%APPDATA%` 的 31 份 `settings.json` 全部是合法 JSON（其中五个本来自己写 `{"fontSize": 100}` 的脚本把主题**并进同一个 JSON**，没有另写一次覆盖掉字号）。**窗口级脚本本地不能跑**（会杀进程、抢焦点、注入按键），这 79 处只能在统一回归那一轮验证。
 
 - 2026-12-02 搜索、Explorer 与布局：编辑器 workspace 全量测试通过，平台 crate 875 项，workspace crate 74 项。覆盖逐项替换确认与变化跳过、路径包含和排除、忽略规则、复制与移动保护、外部目录刷新、分栏尺寸和布局恢复。全屏快捷键另通过专项测试，真实窗口验收待统一回归。
 

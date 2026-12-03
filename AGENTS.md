@@ -82,16 +82,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File D:\github\DocuFlowAI\editor\
 - 一次语义变更 = **一次事务**（如格式化、Agent 批量改动），保证撤销一次整体回退。
 - 失败要**明说原因**：没有语言服务器、服务器断开、状态冲突等，都要在状态栏给出原因，不静默什么都不发生。
 - **键盘焦点只有一个**：终端开着时键盘在终端上（`terminal_has_focus`），别的地方要键（面板、输入框、快捷键）先把焦点要回去；模态面板用 `a_modal_is_open()` 挡住同时开两个。终端与构建任务共用下方面板，互斥时状态栏**明说**原因。
+- **窗口分三轮画**：窗口的矩形 → 窗口的字 → 浮层。浮在内容上的东西（菜单、补全列表、悬浮提示、代码操作、标签页与资源管理器右键菜单、快速打开、符号面板）必须用 `push_overlay_quad` / `push_overlay_text` 画进浮层；画进前两轮会被底下的字**透出来**（面板不透明也挡不住——字是后画的）。面板型窗口（设置、命令面板、搜索、Git、开发者面板）整窗覆盖并提前 `return scene`，不受这条影响。
 
 ## 环境约束（Windows / PowerShell 5.1）
 
 - 仓库目录带 **Low 完整性标签** → 在仓库里构建出的二进制以低完整性运行，**起不了 Medium 完整性的 `node.exe`（os error 5）**。验收脚本因此把编辑器复制到 `%LOCALAPPDATA%\CodeWeaver\check` 再运行。
 - 同一条约束管着 **`git.exe`**（`D:\Program Files\Git\cmd`，Medium 完整性）：仓库里的二进制（含 `cargo test` 的测试二进制）起不了它。因此凡是要真跑 `git` 的单元检查，都得把测试二进制复制到 `%LOCALAPPDATA%` 之外再跑（见 `editor/tools/git-unit-check.ps1`）；`cargo test` 里那组检查会整组跳过并打印 `BLOCKED:`——**跳过不算通过**。
-- 同一条约束还管着**系统临时目录**：`%TEMP%` 是 Medium 完整性，**低完整性的测试二进制写不进去**（`create_dir_all` 报「拒绝访问。 (os error 5)」）。单元测试要落文件就写进 **crate 自己的 `target/`** 里：`crates/platform/src/testing.rs` 的 `scratch()` / `scratch_dir()` / `scratch_project()` 就是干这个的（`CARGO_MANIFEST_DIR/target/test-scratch`）。别用 `std::env::temp_dir()`。
+- 同一条约束还管着**系统临时目录**：`%TEMP%` 是 Medium 完整性，**低完整性的测试二进制写不进去**（`create_dir_all` 报「拒绝访问。 (os error 5)」）。单元测试要落文件就写进 **crate 自己的 `target/`** 里：`crates/platform/src/testing.rs` 的 `scratch()` / `scratch_dir()` / `scratch_project()` 就是干这个的（`CARGO_MANIFEST_DIR/target/test-scratch`）。别用 `std::env::temp_dir()`。跑全量 `cargo test --workspace` 时若只有 `tempfile::tempdir()` 那两条红（`codeweaver-extensions` 的 `downloads_and_installs_a_zip`、`zed-path` 的 `test_canonicalize_restores_on_disk_spelling`），把 `TEMP`/`TMP` 指到工作区内的可写目录即可，那是环境限制不是代码缺陷。
 - 测试**别写用户真实的设置文件**：应用层的测试要把 `zoom_path`（字号设置）等指向 scratch 目录，别让测试去动 `%APPDATA%\CodeWeaver\` 里的真东西。
 - 本机 `rust-analyzer` 是 rustup 代理且组件未装在默认工具链，代理报「Unknown binary」；可用二进制在 `%USERPROFILE%\.rustup\toolchains\1.98.1-x86_64-pc-windows-msvc\bin\rust-analyzer.exe`，用编辑器的 `--lsp <program>` 点名它。
 - 验收用的工程必须自带空 `[workspace]` 表，并放在工作区之外，否则 `cargo locate-project` 会报「believes it's in a workspace when it's not」。
-- **窗口级脚本里数颜色：方块要 sRGB 换算，文字不用。** 显卡把颜色写进 sRGB 屏幕时方块过了转换（`To-Screen`/`To-Pixel`），文字那一遍没过（`To-Bytes`）。拿文字的办法去数方块，数出来永远是 0；六个脚本（`command`/`git`/`search`/`terminal`/`task`/`debug`）曾都踩过这一脚，已改对。新写脚本照着 `tools/command-palette-check.ps1` 的 `To-Pixel`/`To-Bytes` 区分。
+- **窗口级脚本里数颜色：屏幕上的像素就是主题里的十六进制，方块和文字一样。** 渲染器把**色块**颜色转成线性值再写进 sRGB 表面，硬件写出来时变回主题里的那个十六进制；**文字**走 glyphon，它自己转同一条 sRGB 曲线。于是两边是同一个颜色空间、同一套换算，数颜色只有一种办法：常数直接写成字节 `@(r, g, b)`（就是主题里那个槽位的十六进制），后面注明是哪个槽位。**以前不是这样**：色块的颜色被当线性值用、又被表面转了一次，文字那一遍没过，所以方块要用 `To-Pixel`、文字要用 `To-Bytes`，拿错办法数出来永远是 0；六个脚本（`command`/`git`/`search`/`terminal`/`task`/`debug`）踩过"用文字的办法数方块"这一脚，2026-12-02 渲染管线改掉之后 `To-Pixel` 这个换算已不再成立（见 `editor/docs/adr/0009-syntax-highlighting.md` §9）。
+- **窗口级脚本的颜色断言跟着主题走**：断言里的颜色 = 主题里对应槽位的值（`crates/platform/src/themes/codeweaver-dark.json` 的键，槽位名在 `crates/platform/src/theme.rs` 的 `Window` 结构里）。每个脚本把自己的 `%APPDATA%` 指向自己的一份并写 `{"workbench.colorTheme": "CodeWeaver Dark"}`，所以断言的是**代码里那套不透明的主题**，跟编辑器默认长什么样无关（默认是 VS Code 的 `Dark 2026`，它有几个槽位带 alpha，断言那些要算混合，脆）。
 - PowerShell 5.1：不支持 `&&` / `||`，不要用 `/dev/null`、heredoc、`sed -i`；写文件用 `[System.IO.File]::WriteAllText($p, $s, [Text.UTF8Encoding]::new($false))` 防 BOM，临时 `.ps1` 含中文必须存成 UTF-8 **BOM**（否则按 GBK 解析）。
 
 ## Git
