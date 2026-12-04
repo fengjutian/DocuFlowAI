@@ -931,6 +931,104 @@ runner 的退出码是这样定的（`tools/run-window-regression.ps1`）：
 再把 `CODEWEAVER_REPO_ROOT` 指过去。那样这个检查就能真的判，
 任务也会是绿的——**「无法验证」不该和「有东西坏了」用同一个颜色**。
 
+## 6.18 第八轮：agent-check 第一次能被判，三条红是同一个产品缺陷
+
+第八轮 CI（run `47385007878`，跑的是 `642baf8`）：**28 项里 27 过 / 1 败 / 0 无法验证**。
+
+上一轮把兄弟仓库签出来建端点的那一步生效了——**`agent-check` 第一次真的被判**，
+不再是「无法验证」。它自己的 6 条断言里过了 3 条、败了 3 条：
+
+| 断言 | 结果 |
+|---|---|
+| the agent panel is drawn | ✓ 8389 亮像素 |
+| the panel shows what the agent said | ✓ 179778 像素变化 |
+| **the approved change reaches the editor** | ✗ **0** 像素变化 |
+| **the body shows more text than before** | ✗ 437 → 437 |
+| the panel keeps the trail of the change | ✓ 16805 像素变化 |
+| **the changed file is marked in the strip** | ✗ **0** 像素脏标记 |
+
+### 6.18.1 批准是成功的，坏的是「写入」那一步
+
+先看两张截图（`agent-diff.png` 是按键前，`agent-applied.png` 是按键后）：
+
+- 按键前面板写的是「变更 fixture.txt · **批准 0** / 拒绝 0」；
+- 按键后面板写的是「变更 fixture.txt · **批准 1** / 拒绝 0」，块前面的标记从空格变成 `+`，
+  轨迹里多了一行「**[审批] 11558ms fixture.txt · 第 1 块**」。
+
+也就是说 **Ctrl+Alt+1（选块）和 Ctrl+Alt+A（批准）都是好的**，变更块确实被批准了。
+三条红全部出在**下一步**：把批准的块写进缓冲区。
+
+而 `agent-applied.png` 的**状态栏**给出了答案：
+
+> 没有语言服务器，代码操作不了
+
+这是 `request_code_action()` 说的话。也就是说 **Ctrl+Alt+Enter 被 Alt+Enter 的
+「代码操作」路由截走了**——它根本没走到 `handle_agent_key`，
+`apply_pending_diff()` 从来没有被调用过。
+
+### 6.18.2 产品缺陷：Alt+Enter 不该把 Ctrl+Alt+Enter 也吃掉
+
+`crates/platform/src/lib.rs` 的 `handle_action_key()` 原来是这样：
+
+```rust
+if self.modifiers.alt_key() && is_enter(key) {
+    self.request_code_action();
+    return true;
+}
+```
+
+它只看 Alt，不看 Ctrl。而「代码操作」在窗口的按键路线里排在 agent 之前，
+于是 **Ctrl+Alt+Enter 这个「把批准的块写进缓冲区」的键，从来到不了它该去的地方**。
+结果是：**批准了，但没写进去**——面板上写着「批准 1」，缓冲区纹丝不动，
+标签页也不会变脏（三条红其实是同一件事）。
+
+修法（`1a4bb42`）：控制键让它成为另一个键。
+
+```rust
+if self.modifiers.alt_key() && !self.modifiers.control_key() && is_enter(key) {
+```
+
+### 6.18.3 面板从来不说这些键是哪几个
+
+还有一个**用户看得见的问题**：面板从头到尾没有说过「哪些键批准、哪些键写入」。
+它给「需要授权」写了键（「Ctrl+Alt+A 允许 / Ctrl+Alt+N 拒绝」），
+给「冲突」也写了键（「Ctrl+Alt+K 保留我的 / Ctrl+Alt+J 用 Agent 的」），
+唯独**变更块这一节没有**。判据脚本是读源码才知道那几个键的，
+**人是不可能知道的**——这个特性对真人来说是不能用的。
+
+修法：在变更块上面加一行，把四个键说出来。
+
+### 6.18.4 判据的两处加固
+
+- **和弦要一步一步按**：`agent-check` 的 `Send-Chord` 是整个仓库里唯一一个
+  按键之间**不等待**的（lsp-outline 是 60ms，multi-cursor 是 80ms）。
+  窗口是在**读消息的那一刻**读修饰键的状态的，一个一口气注入的和弦
+  有可能被读成「没有修饰键的按键」。第六轮的列选择栽过同一个坑。
+- **多拍一张「已批准」的图**：在「批准」之后、「写入」之前拍一张
+  `agent-approved.png`。这样下一轮再红的时候，一眼能看出是
+  「批准没生效」还是「写入没生效」，不用再从头猜。
+
+### 6.18.5 回归测试
+
+两条，都加在 `crates/platform/src/lib.rs`：
+
+- `the_key_that_writes_the_approved_blocks_is_not_the_key_of_the_code_actions`
+  ——纯单元测试，不需要端点：Alt+Enter 是代码操作的键，Ctrl+Alt+Enter 不是。
+- `the_approved_blocks_reach_the_buffer_through_the_keys`
+  ——真起 node 端点，走**窗口给的按键顺序**（代码操作先、agent 后），
+  按 Ctrl+Alt+1 / Ctrl+Alt+A / Ctrl+Alt+Enter，断言缓冲区变成
+  `FIRST\nkeep\nlast\n`，而磁盘上的文件还没动。
+
+**两条测试都验过「没有修复就会红」**：把修法回退后，
+第二条正好死在「Ctrl+Alt+Enter is not the key of the code actions」上。
+
+本地：`cargo test -p codeweaver-platform --lib` **1182 过 / 0 败 / 1 忽略**；
+`cargo clippy -p codeweaver-platform --all-targets` **0 error**。
+
+（本地跑全量时，那两条 ACP 集成测试会因为仓库目录的低完整性标签而跳过——
+从仓库里启动的程序没有权限启动 node。把测试二进制复制到仓库外再跑，
+两条集成测试都真的跑起来了。）
+
 ## 7. 与上一期的关系
 
 - V0.12.0 的主题默认切换、颜色管线、菜单栏、浮层第三轮、智能 Enter、搜索与文件管理、
