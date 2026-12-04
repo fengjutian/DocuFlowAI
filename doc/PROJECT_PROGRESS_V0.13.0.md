@@ -891,6 +891,10 @@ let viewport = Rect::new(0.0, 0.0, body.size.width, body.size.height);
   `cargo clippy -p codeweaver-platform --all-targets` **0 error**；
   三个改过的脚本过了 PowerShell 语法自检。
 - 第七轮 CI 已触发（run `47380348326`，跑的是 `1b97239`）。
+- **还没有证据的一条**：`agent-check` 仍然是**无法验证**——它要的是**兄弟仓库**
+  `codeweaver-hermes-lab` 里那个真的 ACP 端点（`dist/acp/server.js`），
+  而 CI 只签出了编辑器仓库。**下一步**：CI 里多签一个 `fengjutian/DocuFlowAI`，
+  用 `CODEWEAVER_REPO_ROOT` 指过去，把端点建出来。
 
 ## 7. 与上一期的关系
 
